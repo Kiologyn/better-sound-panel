@@ -1,7 +1,7 @@
 // ==WindhawkMod==
 // @id              custom-sound-panel
 // @name            Custom Sound Panel
-// @description     Reworks the Windows 11 Quick Settings sound page: input devices, disabled devices, a page that grows with its content, no Spatial sound
+// @description     Reworks the Windows 11 Quick Settings sound page: input devices, disabled devices, volume sliders, a page that grows with its content, no Spatial sound
 // @version         0.1.0
 // @author          Kiologyn
 // @github          https://github.com/Kiologyn
@@ -22,13 +22,19 @@ changes and adds elements instead of replacing it.
 
 - **Output device**: the system list stays.
 - **Input device**: a new section with the microphones, built the same way.
-  A click makes a device the default device.
+- **A click** makes a device the default device; a click on a disabled one
+  enables it first.
+- **Volume sliders** for the default output and input device, with a
+  mute button.
+- **On/off switch** on every device to disable or enable it.
 - **Disabled devices**: the eye button next to a section title shows them,
-  dimmed, and puts an on/off switch on every device of the section to
-  disable or enable it. Unplugged devices are not shown.
+  dimmed. Unplugged devices are not shown.
 - **Right click** on a device: set as default, disable or enable.
 - **Spatial sound** is hidden.
 - **Volume mixer** stays as it is.
+- **Hide on focus loss** (optional): Quick Settings take the focus when
+  they open, also from the tray, and close as soon as another window
+  takes it.
 - **Taller page**: the page grows with its devices, up to twice the
   height of the main Quick Settings page, before it starts to scroll.
 
@@ -46,8 +52,14 @@ Everything comes back as it was when the mod is disabled.
 - allowDisable: true
   $name: Disable and enable devices
   $description: >-
-    The eye button that shows disabled devices and on/off switches, and
+    The on/off switches, the eye button that shows disabled devices, and
     "Disable device" / "Enable device" in the right-click menu.
+- hideOnFocusLoss: false
+  $name: Hide on focus loss
+  $description: >-
+    Quick Settings take the focus when they open (also from the tray) and
+    close as soon as another window takes it, also when that happens
+    without a click outside the panel.
 - pageHeight: 200
   $name: Maximum page height, %
   $description: >-
@@ -80,6 +92,7 @@ Everything comes back as it was when the mod is disabled.
 #include <initguid.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mmdeviceapi.h>
+#include <endpointvolume.h>
 
 #include <cstdarg>
 
@@ -150,6 +163,7 @@ struct Settings {
     bool showInputDevices = true;
     bool allowDisable = true;
     int pageHeight = 200;
+    bool hideOnFocusLoss = false;
 };
 Settings g_settings;
 
@@ -158,6 +172,7 @@ void ReadSettings() {
     g_settings.showInputDevices = Wh_GetIntSetting(L"showInputDevices");
     g_settings.allowDisable = Wh_GetIntSetting(L"allowDisable");
     g_settings.pageHeight = Wh_GetIntSetting(L"pageHeight");
+    g_settings.hideOnFocusLoss = Wh_GetIntSetting(L"hideOnFocusLoss");
     if (g_settings.pageHeight < 100) {
         g_settings.pageHeight = 100;
     } else if (g_settings.pageHeight > 400) {
@@ -289,6 +304,29 @@ std::vector<Device> ListDevices(IMMDeviceEnumerator* e, EDataFlow flow) {
                          return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
                      });
     return result;
+}
+
+// Declared here: the mingw headers give the interface no __uuidof.
+constexpr GUID kIID_IAudioEndpointVolume = {
+    0x5cdf2c82, 0x841e, 0x4546, {0x97, 0x22, 0x0c, 0xf7, 0x40, 0x78, 0x22, 0x9a}};
+
+winrt::com_ptr<IAudioEndpointVolume> EndpointVolume(std::wstring const& id) {
+    auto e = id.empty() ? nullptr : CreateEnumerator();
+    if (!e) {
+        return nullptr;
+    }
+    winrt::com_ptr<IMMDevice> device;
+    winrt::com_ptr<IAudioEndpointVolume> volume;
+    HRESULT hr = e->GetDevice(id.c_str(), device.put());
+    if (SUCCEEDED(hr)) {
+        hr = device->Activate(kIID_IAudioEndpointVolume, CLSCTX_ALL, nullptr,
+                              volume.put_void());
+    }
+    if (FAILED(hr)) {
+        Log(L"volume of %ls: %08X", id.c_str(), hr);
+        return nullptr;
+    }
+    return volume;
 }
 
 Snapshot ReadSnapshot() {
@@ -533,6 +571,12 @@ constexpr wchar_t kGlyphView[] = L"\uE890";
 constexpr wchar_t kGlyphHide[] = L"\uED1A";
 constexpr wchar_t kGlyphSpeaker[] = L"\uE7F5";
 constexpr wchar_t kGlyphMic[] = L"\uE720";
+constexpr wchar_t kGlyphMicOff[] = L"\uEC54";
+constexpr wchar_t kGlyphMute[] = L"\uE74F";
+constexpr wchar_t kGlyphVolume0[] = L"\uE992";
+constexpr wchar_t kGlyphVolume1[] = L"\uE993";
+constexpr wchar_t kGlyphVolume2[] = L"\uE994";
+constexpr wchar_t kGlyphVolume3[] = L"\uE995";
 
 struct Section {
     EDataFlow flow = eRender;
@@ -540,6 +584,13 @@ struct Section {
     wuxc::Grid header{nullptr};          // our title row with the eye button
     wuxc::Button eye{nullptr};
     wuxc::ListView list{nullptr};        // our rows (input: all; output: disabled)
+    // The default device's volume.
+    wuxc::Grid volumeRow{nullptr};
+    wuxc::Button mute{nullptr};
+    wuxc::Slider slider{nullptr};
+    winrt::com_ptr<IAudioEndpointVolume> volume;
+    std::wstring volumeId;
+    bool updating = false;               // setting the slider from the device
 };
 
 struct Page {
@@ -556,6 +607,7 @@ struct Page {
     double titleFontSize = 0;
     wux::Style listStyle{nullptr};
     wux::Style itemStyle{nullptr};
+    wux::Style sliderStyle{nullptr};
     wux::Thickness listMargin{}, listPadding{};
     wux::Style rowTextStyle{nullptr};
     double rowTextSize = 0;
@@ -577,6 +629,7 @@ wux::DispatcherTimer g_timer{nullptr};
 std::vector<winrt::weak_ref<wux::FrameworkElement>>* g_roots = nullptr;
 
 void Rebuild();
+void ChooseDevice(std::wstring const& id, EDataFlow flow);
 
 void Collapse(wux::UIElement const& element) {
     if (!element) {
@@ -636,7 +689,7 @@ wuxc::Button IconButton(std::wstring_view glyph, std::wstring_view tip) {
     return b;
 }
 
-// The on/off switch shown in "show disabled" mode.
+// The on/off switch on every device row.
 wuxc::ToggleSwitch MakeToggle(std::wstring const& id, std::wstring const& name,
                               bool on) {
     wuxc::ToggleSwitch t;
@@ -655,6 +708,129 @@ wuxc::ToggleSwitch MakeToggle(std::wstring const& id, std::wstring const& name,
         g_devicesDirty = true;
     });
     return t;
+}
+
+// ---------------------------------------------------------------------------
+// Volume
+// ---------------------------------------------------------------------------
+
+void UpdateMuteGlyph(Section& s, bool muted, double value) {
+    std::wstring_view glyph;
+    if (s.flow == eCapture) {
+        glyph = muted ? kGlyphMicOff : kGlyphMic;
+    } else if (muted) {
+        glyph = kGlyphMute;
+    } else {
+        glyph = value <= 0    ? kGlyphVolume0
+                : value < 34  ? kGlyphVolume1
+                : value < 67  ? kGlyphVolume2
+                              : kGlyphVolume3;
+    }
+    auto text = s.mute.Content().as<wuxc::TextBlock>();
+    if (std::wstring_view{text.Text()} != glyph) {
+        text.Text(glyph);
+    }
+    std::wstring tip = muted ? L"Unmute" : L"Mute";
+    if (std::wstring_view{wux::Automation::AutomationProperties::GetName(s.mute)} != tip) {
+        wuxc::ToolTipService::SetToolTip(s.mute,
+                                         winrt::box_value(winrt::hstring{tip}));
+        wux::Automation::AutomationProperties::SetName(s.mute, tip);
+    }
+}
+
+// Follows the default device and its volume (keys, other apps): from
+// Rebuild and from the timer while the page is open.
+void SyncVolume(Section& s) {
+    if (!s.slider) {
+        return;
+    }
+    auto const& id = g_snapshot.Default(s.flow);
+    if (id != s.volumeId) {
+        s.volumeId = id;
+        s.volume = EndpointVolume(id);
+    }
+    float level = 0;
+    BOOL muted = FALSE;
+    if (s.volume && (FAILED(s.volume->GetMasterVolumeLevelScalar(&level)) ||
+                     FAILED(s.volume->GetMute(&muted)))) {
+        s.volume = nullptr;  // the device went away; Rebuild picks the next
+    }
+    s.volumeRow.Visibility(s.volume ? wux::Visibility::Visible
+                                    : wux::Visibility::Collapsed);
+    if (!s.volume) {
+        return;
+    }
+    double value = std::round(level * 100);
+    if (s.slider.Value() != value) {
+        s.updating = true;
+        s.slider.Value(value);
+        s.updating = false;
+    }
+    UpdateMuteGlyph(s, muted, value);
+}
+
+wuxc::Grid MakeVolumeRow(Section& section) {
+    EDataFlow flow = section.flow;
+    wuxc::Grid row;
+    wuxc::ColumnDefinition c0, c1;
+    c0.Width(wux::GridLengthHelper::Auto());
+    c1.Width(wux::GridLengthHelper::FromValueAndType(1, wux::GridUnitType::Star));
+    row.ColumnDefinitions().Append(c0);
+    row.ColumnDefinitions().Append(c1);
+    row.Margin(wux::Thickness{g_page->listMargin.Left + 8, 0,
+                              g_page->listMargin.Right + 16, 4});
+
+    section.mute = IconButton(flow == eRender ? kGlyphVolume3 : kGlyphMic, L"Mute");
+    section.mute.Width(36);
+    section.mute.Height(36);
+    section.mute.Content().as<wuxc::TextBlock>().FontSize(g_page->iconSize);
+    section.mute.Click([flow](auto&&, auto&&) {
+        if (!g_page) {
+            return;
+        }
+        auto& s = g_page->Of(flow);
+        BOOL muted = FALSE;
+        if (s.volume && SUCCEEDED(s.volume->GetMute(&muted))) {
+            s.volume->SetMute(!muted, nullptr);
+            SyncVolume(s);
+        }
+    });
+    row.Children().Append(section.mute);
+
+    wuxc::Slider slider;
+    if (g_page->sliderStyle) {
+        slider.Style(g_page->sliderStyle);
+    }
+    slider.Minimum(0);
+    slider.Maximum(100);
+    slider.StepFrequency(1);
+    slider.SmallChange(1);
+    slider.LargeChange(10);
+    slider.VerticalAlignment(wux::VerticalAlignment::Center);
+    slider.Margin(wux::Thickness{8, 0, 0, 0});
+    wux::Automation::AutomationProperties::SetName(
+        slider, flow == eRender ? L"Output volume" : L"Input volume");
+    wuxc::Grid::SetColumn(slider, 1);
+    slider.ValueChanged([flow](wf::IInspectable const&,
+                               wuxcp::RangeBaseValueChangedEventArgs const& args) {
+        if (!g_page) {
+            return;
+        }
+        auto& s = g_page->Of(flow);
+        if (s.updating || !s.volume) {
+            return;
+        }
+        s.volume->SetMasterVolumeLevelScalar(
+            static_cast<float>(args.NewValue() / 100), nullptr);
+        BOOL muted = FALSE;
+        s.volume->GetMute(&muted);
+        UpdateMuteGlyph(s, muted, args.NewValue());
+    });
+    row.Children().Append(slider);
+
+    section.slider = slider;
+    section.volumeRow = row;
+    return row;
 }
 
 void ShowDeviceMenu(wux::UIElement const& anchor, Device const& device,
@@ -742,8 +918,7 @@ void DecorateNativeOutputs() {
                 toggle = t;
             }
         }
-        bool wanted = device && g_page->output.showDisabled &&
-                      g_settings.allowDisable;
+        bool wanted = device && g_settings.allowDisable;
         if (toggle && (!wanted || toggle.IsOn() != device->active)) {
             RemoveFromParent(toggle);
             toggle = nullptr;
@@ -777,9 +952,28 @@ void DecorateNativeOutputs() {
                                        args);
                     }
                 });
-            Track(item, [token](wux::DependencyObject const& o) {
+            // The system's click sets only the default device, not the
+            // communications one: set every role, like our own lists.
+            auto tapToken = item.Tapped(
+                [row](wf::IInspectable const&,
+                      wux::Input::TappedRoutedEventArgs const& args) {
+                    auto source =
+                        args.OriginalSource().try_as<wux::DependencyObject>();
+                    if (source && (source.try_as<wuxc::ToggleSwitch>() ||
+                                   FindAncestor<wuxc::ToggleSwitch>(source))) {
+                        return;  // the on/off switch
+                    }
+                    std::wstring n{
+                        wux::Automation::AutomationProperties::GetName(row)};
+                    if (auto d = FindDevice(eRender, n); d && d->active) {
+                        Log(L"click (system list): %ls", d->id.c_str());
+                        ChooseDevice(d->id, eRender);
+                    }
+                });
+            Track(item, [token, tapToken](wux::DependencyObject const& o) {
                 auto i = o.as<wuxc::ListViewItem>();
                 i.RightTapped(token);
+                i.Tapped(tapToken);
                 i.ClearValue(wux::FrameworkElement::TagProperty());
             });
         }
@@ -789,6 +983,54 @@ void DecorateNativeOutputs() {
 // ---------------------------------------------------------------------------
 // Our own rows
 // ---------------------------------------------------------------------------
+
+// A click on a disabled device enables it and makes it the default once
+// it has become active, which takes a moment. XAML thread.
+std::wstring g_pendingDefault;
+ULONGLONG g_pendingSince = 0;
+
+void ChooseDevice(std::wstring const& id, EDataFlow flow) {
+    for (auto const& d : g_snapshot.List(flow)) {
+        if (d.id != id) {
+            continue;
+        }
+        if (d.active) {
+            // Like the system's output list: all roles, even when the
+            // device is the default already (the roles can differ).
+            SetDefault(id, {eConsole, eMultimedia, eCommunications});
+        } else if (g_settings.allowDisable) {
+            SetEnabled(id, true);
+            g_pendingDefault = id;
+            g_pendingSince = GetTickCount64();
+        }
+        g_devicesDirty = true;
+        return;
+    }
+    Log(L"click: device not in the list");
+}
+
+// From Rebuild, with a fresh snapshot.
+void FinishPendingDefault() {
+    if (g_pendingDefault.empty()) {
+        return;
+    }
+    if (GetTickCount64() - g_pendingSince > 5000) {
+        Log(L"enabled device did not become active: %ls",
+            g_pendingDefault.c_str());
+        g_pendingDefault.clear();
+        return;
+    }
+    for (EDataFlow flow : {eRender, eCapture}) {
+        for (auto const& d : g_snapshot.List(flow)) {
+            if (d.id == g_pendingDefault && d.active) {
+                SetDefault(d.id, {eConsole, eMultimedia, eCommunications});
+                g_pendingDefault.clear();
+                g_devicesDirty = true;
+                return;
+            }
+        }
+    }
+}
 
 wuxc::ListViewItem MakeRow(Device const& device, EDataFlow flow) {
     wuxc::ListViewItem item;
@@ -829,12 +1071,13 @@ wuxc::ListViewItem MakeRow(Device const& device, EDataFlow flow) {
         icon.Opacity(0.45);
         text.Opacity(0.45);
     }
-    if (g_settings.allowDisable && g_page->Of(flow).showDisabled) {
+    if (g_settings.allowDisable) {
         auto toggle = MakeToggle(device.id, device.name, device.active);
         wuxc::Grid::SetColumn(toggle, 2);
         grid.Children().Append(toggle);
     }
 
+    grid.Tag(winrt::box_value(winrt::hstring{device.id}));
     item.Content(grid);
     item.RightTapped([device, flow](wf::IInspectable const& sender,
                                     wux::Input::RightTappedRoutedEventArgs const& args) {
@@ -843,7 +1086,7 @@ wuxc::ListViewItem MakeRow(Device const& device, EDataFlow flow) {
     return item;
 }
 
-wuxc::ListView MakeList(bool selectable) {
+wuxc::ListView MakeList(EDataFlow flow, bool selectable) {
     wuxc::ListView list;
     if (g_page->listStyle) {
         list.Style(g_page->listStyle);
@@ -853,6 +1096,20 @@ wuxc::ListView MakeList(bool selectable) {
     list.SelectionMode(selectable ? wuxc::ListViewSelectionMode::Single
                                   : wuxc::ListViewSelectionMode::None);
     list.IsItemClickEnabled(true);
+    list.ItemClick([flow](wf::IInspectable const&,
+                          wuxc::ItemClickEventArgs const& args) {
+        // For an item that is its own container ClickedItem is its
+        // content, so the row grid carries the device id as well.
+        auto element = args.ClickedItem().try_as<wux::FrameworkElement>();
+        std::wstring id;
+        if (element) {
+            id = winrt::unbox_value_or<winrt::hstring>(element.Tag(), L"");
+        }
+        Log(L"click: %ls", id.empty() ? L"(no device id)" : id.c_str());
+        if (!id.empty()) {
+            ChooseDevice(id, flow);
+        }
+    });
     wux::Automation::AutomationProperties::SetName(list, L"Devices");
     return list;
 }
@@ -944,8 +1201,11 @@ void Rebuild() {
         return;
     }
     g_snapshot = ReadSnapshot();
+    FinishPendingDefault();
     FillSection(g_page->output);
     FillSection(g_page->input);
+    SyncVolume(g_page->output);
+    SyncVolume(g_page->input);
     DecorateNativeOutputs();
 }
 
@@ -1035,6 +1295,11 @@ bool TakeOverPage(wux::FrameworkElement const& pageRoot) {
     g_page->output.flow = eRender;
     g_page->input.flow = eCapture;
     TakeStyles(outputTitle, outputList);
+    // The volume mixer's sliders, if it has any yet.
+    if (auto slider = FindDescendant<wuxc::Slider>(
+            pageRoot, [](auto const&) { return true; })) {
+        g_page->sliderStyle = slider.Style();
+    }
 
     // Spatial sound: its group is the ContentPresenter one level under the
     // page's group list.
@@ -1064,10 +1329,11 @@ bool TakeOverPage(wux::FrameworkElement const& pageRoot) {
     uint32_t titleIndex = 0;
     outputStack.Children().IndexOf(outputTitle, titleIndex);
     Insert(outputStack, MakeHeader(L"Output device", g_page->output), titleIndex);
+    Insert(outputStack, MakeVolumeRow(g_page->output), titleIndex + 1);
     Collapse(outputTitle);
     uint32_t listIndex = 0;
     outputStack.Children().IndexOf(outputList, listIndex);
-    g_page->output.list = MakeList(false);
+    g_page->output.list = MakeList(eRender, false);
     Insert(outputStack, g_page->output.list, listIndex + 1);
 
     // Input: in the Spatial sound slot when that is hidden (it keeps the
@@ -1075,23 +1341,9 @@ bool TakeOverPage(wux::FrameworkElement const& pageRoot) {
     if (g_settings.showInputDevices) {
         wuxc::StackPanel section;
         section.Children().Append(MakeHeader(L"Input device", g_page->input));
-        g_page->input.list = MakeList(true);
+        section.Children().Append(MakeVolumeRow(g_page->input));
+        g_page->input.list = MakeList(eCapture, true);
         section.Children().Append(g_page->input.list);
-        g_page->input.list.ItemClick(
-            [](wf::IInspectable const&, wuxc::ItemClickEventArgs const& args) {
-                auto item = args.ClickedItem().try_as<wuxc::ListViewItem>();
-                if (!item) {
-                    return;
-                }
-                std::wstring id{winrt::unbox_value_or<winrt::hstring>(item.Tag(), L"")};
-                for (auto const& d : g_snapshot.inputs) {
-                    if (d.id == id && d.active) {
-                        // Like the system's output list: both roles.
-                        SetDefault(id, {eConsole, eMultimedia, eCommunications});
-                        g_devicesDirty = true;
-                    }
-                }
-            });
         g_page->inputSection = section;
         if (g_settings.hideSpatialSound && spatialStack) {
             for (auto child : spatialStack.Children()) {
@@ -1283,7 +1535,288 @@ void CheckRoot(wux::FrameworkElement const& root) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hide on focus loss
+// ---------------------------------------------------------------------------
+//
+// ControlCenterApplication is the panel's own singleton. OnDeactivated is
+// its light dismiss: it calls Hide, which sets a "hiding" flag and starts
+// the dismiss animation; when that ends, a handler clears the flag and
+// calls HideWindow. If the animation never ends the flag stays set and
+// every later Hide returns at once, so the panel no longer closes when it
+// loses the focus. Here: the normal path first, and if the panel is still
+// shown half a second later (or the flag is stuck already), what that
+// handler does: clear the flag and call HideWindow. XAML thread.
+
+using GetInstance_t = void*(WINAPI*)();
+using AppMethod_t = void(WINAPI*)(void* pThis);
+GetInstance_t g_appGetInstance = nullptr;
+AppMethod_t g_appOnDeactivated = nullptr;
+AppMethod_t g_appHideWindow = nullptr;
+void* g_appHide = nullptr;      // only read, to find the flag's offset
+uint32_t g_hidingOffset = 0;    // 0: not found, the flag is left alone
+bool g_panelHadFocus = false;
+bool g_focusPending = false;    // the panel is to take the focus
+bool g_panelWasShown = false;
+HWND g_shownOver = nullptr;     // in front when the panel appeared (tray click)
+ULONGLONG g_dismissAt = 0;      // when the normal path was asked, 0: not yet
+ULONGLONG g_taskbarSince = 0;   // the taskbar in front, mouse released
+ULONGLONG g_lastShowAt = 0;     // the last Show (a launch, e.g. a tray button)
+using AppShow_t = void(WINAPI*)(void* pThis, void* args);
+AppShow_t g_appShow = nullptr;
+
+// The taskbar: its tray button opens and closes the panel itself.
+bool IsTaskbar(HWND wnd) {
+    wchar_t cls[32] = L"";
+    GetClassNameW(GetAncestor(wnd, GA_ROOT), cls, ARRAYSIZE(cls));
+    return !wcscmp(cls, L"Shell_TrayWnd") ||
+           !wcscmp(cls, L"Shell_SecondaryTrayWnd");
+}
+
+// Hide sets the flag with "mov byte ptr [reg+disp32], 1" (C6 8x disp32 01)
+// before it starts the animation: take the offset from there.
+void FindHidingFlag() {
+    auto code = static_cast<BYTE const*>(g_appHide);
+    if (!code) {
+        return;
+    }
+    for (int i = 0; i < 0x300 - 7; i++) {
+        if (code[i] == 0xC6 && (code[i + 1] & 0xF8) == 0x80 &&
+            code[i + 1] != 0x84 && code[i + 6] == 1) {
+            uint32_t disp = *reinterpret_cast<uint32_t const*>(code + i + 2);
+            if (disp >= 0x40 && disp < 0x1000) {
+                g_hidingOffset = disp;
+                return;
+            }
+        }
+        if (code[i] == 0xC3 && code[i + 1] == 0xCC) {
+            return;  // end of the function
+        }
+    }
+}
+
+// The panel's window: the HWND is the singleton's first field after its
+// interfaces (ShowAndPositionWindow passes [this+20h] to SetForegroundWindow).
+constexpr size_t kAppWindowOffset = 0x20;
+
+HWND PanelWindow(void* app) {
+    HWND wnd = *reinterpret_cast<HWND*>(static_cast<BYTE*>(app) +
+                                        kAppWindowOffset);
+    DWORD pid = 0;
+    if (!wnd || !IsWindow(wnd) || !GetWindowThreadProcessId(wnd, &pid) ||
+        pid != GetCurrentProcessId()) {
+        return nullptr;
+    }
+    return wnd;
+}
+
+// When the panel is opened from the tray, its own SetForegroundWindow is
+// refused (the click went to the taskbar, another process), so it never
+// has the focus. Joining the foreground window's input queue for the call
+// lets it through.
+void TakeFocus(HWND foreground) {
+    void* app = g_appGetInstance();
+    HWND wnd = app ? PanelWindow(app) : nullptr;
+    if (!wnd) {
+        Log(L"focus: the panel window was not found");
+        return;
+    }
+    DWORD me = GetCurrentThreadId();
+    DWORD them = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+    bool attached = them && them != me && AttachThreadInput(me, them, TRUE);
+    BOOL ok = SetForegroundWindow(wnd);
+    if (attached) {
+        AttachThreadInput(me, them, FALSE);
+    }
+    bool taken = ok && GetForegroundWindow() == wnd;
+    if (taken) {
+        g_panelHadFocus = true;
+        g_lastShowAt = 0;  // this launch is handled
+    }
+    Log(L"focus: taken by the panel: %ls", taken ? L"yes" : L"no");
+}
+
+// The panel's window when it can be found: XamlRoot.IsHostVisible stays
+// true after HideWindow, so it is only the fallback.
+bool PanelShown() {
+    if (void* app = g_appGetInstance ? g_appGetInstance() : nullptr) {
+        if (HWND wnd = PanelWindow(app)) {
+            return IsWindowVisible(wnd);
+        }
+    }
+    if (!g_roots) {
+        return false;
+    }
+    for (auto const& weak : *g_roots) {
+        auto root = weak.get();
+        auto xamlRoot = root ? root.XamlRoot() : nullptr;
+        if (xamlRoot && xamlRoot.IsHostVisible()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void WINAPI AppOnDeactivated_Hook(void* pThis) {
+    HWND foreground = GetForegroundWindow();
+    wchar_t cls[64] = L"";
+    if (foreground) {
+        GetClassNameW(foreground, cls, ARRAYSIZE(cls));
+    }
+    // The taskbar takes the focus on every click on it: right after the
+    // panel is opened from the tray, and on the tray click that closes it.
+    // The light dismiss would close the panel there, and in the second case
+    // the tray button would then open it again. Left to the tray button and
+    // to the timer (a click elsewhere on the taskbar).
+    if (g_settings.hideOnFocusLoss && (!foreground || IsTaskbar(foreground))) {
+        Log(L"system: panel deactivated by the taskbar, left open");
+        return;
+    }
+    Log(L"system: panel deactivated, foreground %ls", cls);
+    g_appOnDeactivated(pThis);
+}
+
+// Show runs on every launch, also when the panel is open already and a
+// tray button only switches its page.
+void WINAPI AppShow_Hook(void* pThis, void* args) {
+    g_lastShowAt = GetTickCount64();
+    g_appShow(pThis, args);
+}
+
+void ResetFocusState() {
+    g_panelHadFocus = false;
+    g_panelWasShown = false;
+    g_focusPending = false;
+    g_dismissAt = 0;
+    g_taskbarSince = 0;
+}
+
+void WINAPI AppHideWindow_Hook(void* pThis) {
+    Log(L"system: panel window hidden");
+    g_appHideWindow(pThis);
+    ResetFocusState();  // also when it is shown again before the next tick
+}
+
+void CheckFocus() {
+    if (!g_settings.hideOnFocusLoss || !g_appGetInstance ||
+        !g_appOnDeactivated) {
+        return;
+    }
+    if (!PanelShown()) {
+        ResetFocusState();
+        return;
+    }
+    HWND foreground = GetForegroundWindow();
+    if (!g_panelWasShown) {
+        g_panelWasShown = true;
+        g_shownOver = foreground;
+        DWORD shownPid = 0;
+        if (foreground) {
+            GetWindowThreadProcessId(foreground, &shownPid);
+        }
+        g_focusPending = shownPid != GetCurrentProcessId();
+    }
+    if (g_focusPending) {
+        // Not while the tray click is still held: on release the taskbar
+        // takes the focus back and the system's light dismiss closes the
+        // panel at once.
+        if ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) &
+            0x8000) {
+            return;
+        }
+        g_focusPending = false;
+        if (foreground == g_shownOver) {
+            TakeFocus(foreground);
+            foreground = GetForegroundWindow();
+        }
+    }
+    if (!foreground) {
+        return;  // between two windows
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    if (pid == GetCurrentProcessId()) {
+        g_panelHadFocus = true;
+        g_dismissAt = 0;
+        return;
+    }
+    if (IsTaskbar(foreground)) {
+        // The tray button closes the panel on its own; a click elsewhere on
+        // the taskbar does not: once the mouse is released and the panel is
+        // still shown a moment later, that is a focus loss.
+        if (!g_panelHadFocus) {
+            return;
+        }
+        if ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) &
+            0x8000) {
+            g_taskbarSince = 0;
+            return;
+        }
+        ULONGLONG t = GetTickCount64();
+        if (g_lastShowAt && t - g_lastShowAt < 1500) {
+            // A tray button that opened another page of the open panel.
+            g_lastShowAt = 0;
+            g_taskbarSince = 0;
+            Log(L"focus: the panel was launched again from the taskbar");
+            TakeFocus(foreground);
+            return;
+        }
+        if (!g_taskbarSince) {
+            g_taskbarSince = t;
+        }
+        if (t - g_taskbarSince < 400) {
+            return;
+        }
+    } else {
+        g_taskbarSince = 0;
+    }
+    if (!g_panelHadFocus && foreground == g_shownOver) {
+        return;  // opened without taking the focus; nothing else came in front
+    }
+    void* app = g_appGetInstance();
+    if (!app) {
+        return;
+    }
+    BYTE* hiding = g_hidingOffset
+                       ? static_cast<BYTE*>(app) + g_hidingOffset
+                       : nullptr;
+    ULONGLONG now = GetTickCount64();
+    if (!g_dismissAt) {
+        wchar_t cls[64] = L"";
+        GetClassNameW(foreground, cls, ARRAYSIZE(cls));
+        g_dismissAt = now;
+        if (hiding && *hiding) {
+            // The system's light dismiss is already at it (or its flag is
+            // stuck from before): wait. Hiding the window under a running
+            // animation lets that animation hide the panel again later,
+            // when it has been opened anew.
+            Log(L"focus lost to %ls: the system is hiding the panel", cls);
+        } else {
+            Log(L"focus lost to %ls: hiding the panel", cls);
+            g_appOnDeactivated(app);
+        }
+        return;
+    }
+    if (now - g_dismissAt < 1500) {
+        return;  // the dismiss animation is running
+    }
+    if (!g_appHideWindow) {
+        Log(L"focus lost: the panel is still shown");
+        g_panelHadFocus = false;
+        g_shownOver = foreground;
+        return;
+    }
+    Log(L"focus lost: the panel is still shown, hiding the window");
+    if (hiding) {
+        *hiding = 0;
+    }
+    g_appHideWindow(app);
+    ResetFocusState();
+    g_shownOver = foreground;
+}
+
 void OnTimer() {
+    CheckFocus();
     if (!g_page) {
         return;
     }
@@ -1298,6 +1831,8 @@ void OnTimer() {
     } else {
         // Recycled or new item containers in the system's list.
         DecorateNativeOutputs();
+        SyncVolume(g_page->output);
+        SyncVolume(g_page->input);
     }
 }
 
@@ -1461,6 +1996,46 @@ void InstallDiscoveryHooks(HMODULE controlCenter, bool applyNow) {
         Log(L"ControlCenterView::OnGotFocus not found; the mod is inactive");
         return;
     }
+    // Only looked up, not hooked: for "hide on focus loss".
+    WindhawkUtils::SYMBOL_HOOK appSymbols[] = {
+        {
+            {LR"(public: static class winrt::ControlCenter::ControlCenterApplication & __cdecl winrt::ControlCenter::ControlCenterApplication::GetInstance(void))"},
+            reinterpret_cast<void**>(&g_appGetInstance),
+            nullptr,
+            true,
+        },
+        {
+            {LR"(private: void __cdecl winrt::ControlCenter::ControlCenterApplication::OnDeactivated(void))"},
+            reinterpret_cast<void**>(&g_appOnDeactivated),
+            reinterpret_cast<void*>(AppOnDeactivated_Hook),
+            true,
+        },
+        {
+            {LR"(private: void __cdecl winrt::ControlCenter::ControlCenterApplication::HideWindow(void))"},
+            reinterpret_cast<void**>(&g_appHideWindow),
+            reinterpret_cast<void*>(AppHideWindow_Hook),
+            true,
+        },
+        {
+            {LR"(public: void __cdecl winrt::ControlCenter::ControlCenterApplication::Show(struct winrt::ControlCenter::ControlCenterLaunchArgs))"},
+            reinterpret_cast<void**>(&g_appShow),
+            reinterpret_cast<void*>(AppShow_Hook),
+            true,
+        },
+        {
+            {LR"(public: void __cdecl winrt::ControlCenter::ControlCenterApplication::Hide(struct winrt::ControlCenter::ControlCenterDismissArgs))"},
+            &g_appHide,
+            nullptr,
+            true,
+        },
+    };
+    WindhawkUtils::HookSymbols(controlCenter, appSymbols, ARRAYSIZE(appSymbols));
+    FindHidingFlag();
+    Log(L"panel dismiss: light dismiss %ls, hide window %ls, show %ls, "
+        L"hiding flag %X",
+        g_appGetInstance && g_appOnDeactivated ? L"found" : L"not found",
+        g_appHideWindow ? L"found" : L"not found",
+        g_appShow ? L"found" : L"not found", g_hidingOffset);
     if (applyNow && !Wh_ApplyHookOperations()) {
         Log(L"hook registered but not armed");
         return;
