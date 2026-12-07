@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              custom-sound-panel
 // @name            Custom Sound Panel
-// @description     Probe build: logs the Quick Settings sound page tree and the audio devices, changes nothing
-// @version         0.0.2
+// @description     Reworks the Windows 11 Quick Settings sound page: input devices, disabled devices, a page that grows with its content, no Spatial sound
+// @version         0.1.0
 // @author          Kiologyn
 // @github          https://github.com/Kiologyn
 // @homepage        https://github.com/Kiologyn/custom-sound-panel
@@ -14,19 +14,46 @@
 
 // ==WindhawkModReadme==
 /*
-# Custom Sound Panel (probe)
+# Custom Sound Panel
 
-Development build. It does not change anything on screen: it writes the
-structure of the Quick Settings panels and the list of audio devices to the
-log, so the real mod can be built on top of the system's own sound page.
+Changes the Sound output page of Windows 11 Quick Settings (the arrow next to
+the volume slider, or Win+Ctrl+V). The page keeps its own look: the mod
+changes and adds elements instead of replacing it.
+
+- **Output device**: the system list stays.
+- **Input device**: a new section with the microphones, built the same way.
+  A click makes a device the default device.
+- **Disabled devices**: the eye button next to a section title shows them,
+  dimmed, and puts an on/off switch on every device of the section to
+  disable or enable it. Unplugged devices are not shown.
+- **Right click** on a device: set as default, disable or enable.
+- **Spatial sound** is hidden.
+- **Volume mixer** stays as it is.
+- **Taller page**: the page grows with its devices, up to twice the
+  height of the main Quick Settings page, before it starts to scroll.
+
+Everything comes back as it was when the mod is disabled.
 */
 // ==/WindhawkModReadme==
 
 // ==WindhawkModSettings==
 /*
-- maxDumps: 40
-  $name: Maximum tree dumps
-  $description: How many times the panel tree is written to the log per session.
+- hideSpatialSound: true
+  $name: Hide Spatial sound
+- showInputDevices: true
+  $name: Show input devices
+  $description: Adds a section for microphones and other input devices.
+- allowDisable: true
+  $name: Disable and enable devices
+  $description: >-
+    The eye button that shows disabled devices and on/off switches, and
+    "Disable device" / "Enable device" in the right-click menu.
+- pageHeight: 200
+  $name: Maximum page height, %
+  $description: >-
+    How tall the sound page can grow to fit its devices, in percent of the
+    system's height (the main Quick Settings page). 100 keeps the system
+    height. It never grows past the screen.
 */
 // ==/WindhawkModSettings==
 
@@ -37,10 +64,13 @@ log, so the real mod can be built on top of the system's own sound page.
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.UI.h>
+#include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 
 #pragma pop_macro("GetCurrentTime")
@@ -52,9 +82,11 @@ log, so the real mod can be built on top of the system's own sound page.
 #include <mmdeviceapi.h>
 
 #include <cstdarg>
+
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <functional>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -66,37 +98,42 @@ namespace wuxm = winrt::Windows::UI::Xaml::Media;
 
 namespace {
 
-// Probe only: the shared debug-output reader may be taken by another tool, so
-// every line also goes to %TEMP%\custom-sound-panel.log.
-std::mutex g_logMutex;
+// ===========================================================================
+// Log
+// ===========================================================================
+//
+// Wh_Log, and for development a copy in %TEMP%\custom-sound-panel.log: only
+// when that file already exists, so users never get one. The shared
+// debug-output reader can be taken by another tool; the file cannot.
 
 void Log(const wchar_t* format, ...) {
-    wchar_t buf[2048];
+    wchar_t buf[1024];
     va_list args;
     va_start(args, format);
     _vsnwprintf_s(buf, _TRUNCATE, format, args);
     va_end(args);
     Wh_Log(L"%ls", buf);
 
-    std::lock_guard<std::mutex> lock(g_logMutex);
     wchar_t path[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, path);
     if (!n || n > MAX_PATH - 32) {
         return;
     }
     wcscat_s(path, L"custom-sound-panel.log");
-    HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = CreateFileW(path, FILE_APPEND_DATA,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         return;
     }
     SYSTEMTIME t;
     GetLocalTime(&t);
-    wchar_t line[2100];
-    swprintf_s(line, L"%02u:%02u:%02u.%03u %ls\r\n", t.wHour, t.wMinute, t.wSecond,
-               t.wMilliseconds, buf);
-    char utf8[6400];
-    int len = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
+    wchar_t line[1100];
+    swprintf_s(line, L"%02u:%02u:%02u.%03u %ls\r\n", t.wHour, t.wMinute,
+               t.wSecond, t.wMilliseconds, buf);
+    char utf8[3300];
+    int len = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8),
+                                  nullptr, nullptr);
     if (len > 1) {
         DWORD written;
         WriteFile(file, utf8, len - 1, &written, nullptr);
@@ -104,33 +141,80 @@ void Log(const wchar_t* format, ...) {
     CloseHandle(file);
 }
 
-std::atomic<DWORD> g_xamlThreadId{0};
-std::atomic<bool> g_discoveryHooked{false};
-int g_maxDumps = 40;
+// ===========================================================================
+// Settings
+// ===========================================================================
 
-// XAML thread only.
-struct Watch {
-    winrt::weak_ref<wux::FrameworkElement> view;
-    wux::DispatcherTimer timer{nullptr};
-    std::wstring lastSignature;
+struct Settings {
+    bool hideSpatialSound = true;
+    bool showInputDevices = true;
+    bool allowDisable = true;
+    int pageHeight = 200;
 };
-std::vector<Watch>* g_watches = nullptr;
-int g_dumps = 0;
-bool g_devicesLogged = false;
+Settings g_settings;
 
-// ---------------------------------------------------------------------------
-// Audio devices
-// ---------------------------------------------------------------------------
-
-const wchar_t* StateName(DWORD state) {
-    switch (state) {
-        case DEVICE_STATE_ACTIVE: return L"active";
-        case DEVICE_STATE_DISABLED: return L"disabled";
-        case DEVICE_STATE_NOTPRESENT: return L"notpresent";
-        case DEVICE_STATE_UNPLUGGED: return L"unplugged";
+void ReadSettings() {
+    g_settings.hideSpatialSound = Wh_GetIntSetting(L"hideSpatialSound");
+    g_settings.showInputDevices = Wh_GetIntSetting(L"showInputDevices");
+    g_settings.allowDisable = Wh_GetIntSetting(L"allowDisable");
+    g_settings.pageHeight = Wh_GetIntSetting(L"pageHeight");
+    if (g_settings.pageHeight < 100) {
+        g_settings.pageHeight = 100;
+    } else if (g_settings.pageHeight > 400) {
+        g_settings.pageHeight = 400;
     }
-    return L"?";
 }
+
+// ===========================================================================
+// Audio devices
+// ===========================================================================
+
+// Undocumented, but stable since Windows 7 and used by the sound control
+// panel itself, SoundSwitch, EarTrumpet and others. Only the last two
+// methods are called; the others are declared to keep the vtable in order.
+struct IPolicyConfig : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, void**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, void**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, void*, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64,
+                                                          PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, INT, const void*,
+                                                       PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, INT, const void*,
+                                                       PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR, ERole) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
+// {f8679f50-850a-41cf-9c72-430f290290c8}
+constexpr GUID IID_IPolicyConfig = {
+    0xf8679f50, 0x850a, 0x41cf, {0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8}};
+
+// {870af99c-171d-4f9e-af0d-e63df40c2bc9}
+constexpr GUID CLSID_PolicyConfigClient = {
+    0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}};
+
+struct Device {
+    std::wstring id;
+    std::wstring name;
+    bool active = false;  // otherwise disabled; unplugged/absent are skipped
+};
+
+struct Snapshot {
+    std::vector<Device> outputs, inputs;
+    std::wstring defaultOutput, defaultInput;
+
+    std::vector<Device> const& List(EDataFlow flow) const {
+        return flow == eRender ? outputs : inputs;
+    }
+    std::wstring const& Default(EDataFlow flow) const {
+        return flow == eRender ? defaultOutput : defaultInput;
+    }
+};
 
 std::wstring DefaultId(IMMDeviceEnumerator* e, EDataFlow flow, ERole role) {
     winrt::com_ptr<IMMDevice> device;
@@ -146,260 +230,1141 @@ std::wstring DefaultId(IMMDeviceEnumerator* e, EDataFlow flow, ERole role) {
     return result;
 }
 
-void LogDevices() {
+winrt::com_ptr<IMMDeviceEnumerator> CreateEnumerator() {
     winrt::com_ptr<IMMDeviceEnumerator> e;
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
                                   CLSCTX_ALL, IID_PPV_ARGS(e.put()));
     if (FAILED(hr)) {
-        Log(L"devices: MMDeviceEnumerator failed %08X", hr);
-        return;
+        Log(L"MMDeviceEnumerator failed: %08X", hr);
+        return nullptr;
     }
-    for (EDataFlow flow : {eRender, eCapture}) {
-        std::wstring console = DefaultId(e.get(), flow, eConsole);
-        std::wstring multimedia = DefaultId(e.get(), flow, eMultimedia);
-        std::wstring comms = DefaultId(e.get(), flow, eCommunications);
-        winrt::com_ptr<IMMDeviceCollection> list;
-        if (FAILED(e->EnumAudioEndpoints(flow, DEVICE_STATEMASK_ALL,
-                                         list.put()))) {
-            continue;
-        }
-        UINT count = 0;
-        list->GetCount(&count);
-        Log(L"devices: %ls, %u endpoints",
-               flow == eRender ? L"output" : L"input", count);
-        for (UINT i = 0; i < count; i++) {
-            winrt::com_ptr<IMMDevice> device;
-            if (FAILED(list->Item(i, device.put()))) {
-                continue;
-            }
-            LPWSTR id = nullptr;
-            device->GetId(&id);
-            DWORD state = 0;
-            device->GetState(&state);
-            std::wstring name = L"?";
-            winrt::com_ptr<IPropertyStore> props;
-            if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, props.put()))) {
-                PROPVARIANT v;
-                PropVariantInit(&v);
-                if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &v)) &&
-                    v.vt == VT_LPWSTR) {
-                    name = v.pwszVal;
-                }
-                PropVariantClear(&v);
-            }
-            std::wstring roles;
-            if (id && console == id) roles += L" [console]";
-            if (id && multimedia == id) roles += L" [multimedia]";
-            if (id && comms == id) roles += L" [comms]";
-            Log(L"  %-10ls %ls%ls  id=%ls", StateName(state), name.c_str(),
-                   roles.c_str(), id ? id : L"?");
-            if (id) {
-                CoTaskMemFree(id);
-            }
-        }
-    }
+    return e;
 }
 
-// ---------------------------------------------------------------------------
-// Tree dump
-// ---------------------------------------------------------------------------
+std::vector<Device> ListDevices(IMMDeviceEnumerator* e, EDataFlow flow) {
+    std::vector<Device> result;
+    winrt::com_ptr<IMMDeviceCollection> list;
+    if (FAILED(e->EnumAudioEndpoints(
+            flow, DEVICE_STATE_ACTIVE | DEVICE_STATE_DISABLED, list.put()))) {
+        return result;
+    }
+    UINT count = 0;
+    list->GetCount(&count);
+    for (UINT i = 0; i < count; i++) {
+        winrt::com_ptr<IMMDevice> device;
+        if (FAILED(list->Item(i, device.put()))) {
+            continue;
+        }
+        Device d;
+        LPWSTR id = nullptr;
+        if (FAILED(device->GetId(&id))) {
+            continue;
+        }
+        d.id = id;
+        CoTaskMemFree(id);
+        DWORD state = 0;
+        device->GetState(&state);
+        d.active = state == DEVICE_STATE_ACTIVE;
+        winrt::com_ptr<IPropertyStore> props;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, props.put()))) {
+            PROPVARIANT v;
+            PropVariantInit(&v);
+            if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &v)) &&
+                v.vt == VT_LPWSTR) {
+                d.name = v.pwszVal;
+            }
+            PropVariantClear(&v);
+        }
+        if (d.name.empty()) {
+            d.name = d.id;
+        }
+        result.push_back(std::move(d));
+    }
+    // Active first, then by name, so the list does not jump around.
+    std::stable_sort(result.begin(), result.end(),
+                     [](Device const& a, Device const& b) {
+                         if (a.active != b.active) {
+                             return a.active;
+                         }
+                         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+                     });
+    return result;
+}
 
-std::wstring Describe(wux::DependencyObject const& obj) {
-    std::wstring s{winrt::get_class_name(obj)};
-    auto fe = obj.try_as<wux::FrameworkElement>();
-    if (!fe) {
+Snapshot ReadSnapshot() {
+    Snapshot s;
+    auto e = CreateEnumerator();
+    if (!e) {
         return s;
     }
-    if (auto name = fe.Name(); !name.empty()) {
-        s += L" #" + std::wstring{name};
-    }
-    if (auto an = wux::Automation::AutomationProperties::GetName(fe);
-        !an.empty()) {
-        s += L" a=\"" + std::wstring{an} + L"\"";
-    }
-    if (auto aid = wux::Automation::AutomationProperties::GetAutomationId(fe);
-        !aid.empty()) {
-        s += L" aid=" + std::wstring{aid};
-    }
-    if (auto tb = obj.try_as<wuxc::TextBlock>()) {
-        s += L" text=\"" + std::wstring{tb.Text()} + L"\"";
-    }
-    if (auto cc = obj.try_as<wuxc::ContentControl>()) {
-        if (auto str = cc.Content().try_as<winrt::hstring>()) {
-            s += L" content=\"" + std::wstring{*str} + L"\"";
-        } else if (auto c = cc.Content()) {
-            s += L" content:" + std::wstring{winrt::get_class_name(c)};
-        }
-    }
-    if (auto tb = obj.try_as<wuxcp::ToggleButton>()) {
-        auto checked = tb.IsChecked();
-        s += checked ? (checked.Value() ? L" checked" : L" unchecked")
-                     : L" indeterminate";
-    }
-    if (auto sel = obj.try_as<wuxcp::SelectorItem>()) {
-        s += sel.IsSelected() ? L" selected" : L"";
-    }
-    if (auto ts = obj.try_as<wuxc::ToggleSwitch>()) {
-        s += ts.IsOn() ? L" on" : L" off";
-    }
-    if (auto rb = obj.try_as<wuxcp::RangeBase>()) {
-        s += L" value=" + std::to_wstring(rb.Value());
-    }
-    if (auto ic = obj.try_as<wuxc::ItemsControl>()) {
-        s += L" items=" + std::to_wstring(ic.Items().Size());
-        if (auto src = ic.ItemsSource()) {
-            s += L" source:" + std::wstring{winrt::get_class_name(src)};
-        }
-    }
-    if (fe.Visibility() == wux::Visibility::Collapsed) {
-        s += L" COLLAPSED";
-    }
-    if (auto dc = fe.DataContext()) {
-        auto parent = wuxm::VisualTreeHelper::GetParent(fe)
-                          .try_as<wux::FrameworkElement>();
-        if (!parent || parent.DataContext() != dc) {
-            s += L" dc:" + std::wstring{winrt::get_class_name(dc)};
-        }
-    }
-    wchar_t size[64];
-    swprintf_s(size, L" %.0fx%.0f", fe.ActualWidth(), fe.ActualHeight());
-    s += size;
+    s.outputs = ListDevices(e.get(), eRender);
+    s.inputs = ListDevices(e.get(), eCapture);
+    s.defaultOutput = DefaultId(e.get(), eRender, eConsole);
+    s.defaultInput = DefaultId(e.get(), eCapture, eConsole);
     return s;
 }
 
-void Walk(wux::DependencyObject const& obj, int depth,
-          std::function<void(wux::DependencyObject const&, int)> const& fn) {
-    if (!obj || depth > 80) {
+winrt::com_ptr<IPolicyConfig> PolicyConfig() {
+    winrt::com_ptr<IPolicyConfig> config;
+    HRESULT hr = CoCreateInstance(CLSID_PolicyConfigClient, nullptr, CLSCTX_ALL,
+                                  IID_IPolicyConfig, config.put_void());
+    if (FAILED(hr)) {
+        Log(L"PolicyConfigClient failed: %08X", hr);
+        return nullptr;
+    }
+    return config;
+}
+
+void SetDefault(std::wstring const& id, std::initializer_list<ERole> roles) {
+    auto config = PolicyConfig();
+    if (!config) {
         return;
     }
-    fn(obj, depth);
-    int n = wuxm::VisualTreeHelper::GetChildrenCount(obj);
-    for (int i = 0; i < n; i++) {
-        Walk(wuxm::VisualTreeHelper::GetChild(obj, i), depth + 1, fn);
+    for (ERole role : roles) {
+        HRESULT hr = config->SetDefaultEndpoint(id.c_str(), role);
+        Log(L"set default role %d: %08X  %ls", role, hr, id.c_str());
     }
 }
 
-std::vector<wux::DependencyObject> Roots(wux::FrameworkElement const& view) {
-    std::vector<wux::DependencyObject> roots;
-    auto xamlRoot = view.XamlRoot();
-    if (xamlRoot && xamlRoot.Content()) {
-        roots.push_back(xamlRoot.Content());
-        for (auto popup :
-             wuxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(xamlRoot)) {
-            roots.push_back(popup.Child());
+void SetEnabled(std::wstring const& id, bool enabled) {
+    auto config = PolicyConfig();
+    if (!config) {
+        return;
+    }
+    HRESULT hr = config->SetEndpointVisibility(id.c_str(), enabled);
+    Log(L"%ls device: %08X  %ls", enabled ? L"enable" : L"disable", hr,
+           id.c_str());
+}
+
+// Device events arrive on an audio-service thread. They only raise a flag;
+// the XAML thread picks it up on its timer, so nothing is ever queued to the
+// XAML thread that could still be pending when the mod unloads.
+std::atomic<bool> g_devicesDirty{true};
+
+class NotificationClient : public IMMNotificationClient {
+   public:
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == __uuidof(IUnknown) ||
+            riid == __uuidof(IMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient*>(this);
+            return S_OK;
         }
-    } else {
-        roots.push_back(view);
+        *ppv = nullptr;
+        return E_NOINTERFACE;
     }
-    return roots;
-}
+    // A static object: the audio service holds it only while registered.
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
 
-// Cheap description of what is in the tree, to dump only when it changes.
-std::wstring Signature(std::vector<wux::DependencyObject> const& roots) {
-    std::wstring sig;
-    for (auto const& root : roots) {
-        Walk(root, 0, [&](wux::DependencyObject const& o, int depth) {
-            sig += std::to_wstring(depth);
-            sig += winrt::get_class_name(o);
-            if (auto tb = o.try_as<wuxc::TextBlock>()) {
-                sig += tb.Text();
-            }
-            if (auto fe = o.try_as<wux::UIElement>();
-                fe && fe.Visibility() == wux::Visibility::Collapsed) {
-                sig += L"-";
-            }
-        });
+    STDMETHODIMP OnDeviceStateChanged(LPCWSTR, DWORD) override {
+        g_devicesDirty = true;
+        return S_OK;
     }
-    return sig;
-}
-
-void Dump(std::vector<wux::DependencyObject> const& roots) {
-    g_dumps++;
-    Log(L"===== dump %d, %zu root(s) =====", g_dumps, roots.size());
-    int lines = 0;
-    for (auto const& root : roots) {
-        Walk(root, 0, [&](wux::DependencyObject const& o, int depth) {
-            if (lines++ > 4000) {
-                return;
-            }
-            try {
-                Log(L"%*ls%ls", depth, L"", Describe(o).c_str());
-            } catch (...) {
-                Log(L"%*ls<describe threw %08X>", depth, L"",
-                       winrt::to_hresult());
-            }
-        });
+    STDMETHODIMP OnDeviceAdded(LPCWSTR) override {
+        g_devicesDirty = true;
+        return S_OK;
     }
-    Log(L"===== end dump %d (%d lines) =====", g_dumps, lines);
-}
+    STDMETHODIMP OnDeviceRemoved(LPCWSTR) override {
+        g_devicesDirty = true;
+        return S_OK;
+    }
+    STDMETHODIMP OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override {
+        g_devicesDirty = true;
+        return S_OK;
+    }
+    STDMETHODIMP OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY key) override {
+        if (key == PKEY_Device_FriendlyName) {
+            g_devicesDirty = true;
+        }
+        return S_OK;
+    }
+};
 
-void Tick(Watch& watch) {
-    auto view = watch.view.get();
-    if (!view) {
-        watch.timer.Stop();
-        Log(L"view gone, watch stopped");
+NotificationClient g_notificationClient;
+winrt::com_ptr<IMMDeviceEnumerator> g_notifyEnumerator;
+
+void RegisterNotifications() {
+    if (g_notifyEnumerator) {
         return;
     }
-    if (g_dumps >= g_maxDumps) {
-        return;
-    }
-    auto roots = Roots(view);
-    std::wstring sig = Signature(roots);
-    if (sig != watch.lastSignature) {
-        watch.lastSignature = std::move(sig);
-        Dump(roots);
+    g_notifyEnumerator = CreateEnumerator();
+    if (g_notifyEnumerator) {
+        HRESULT hr = g_notifyEnumerator->RegisterEndpointNotificationCallback(
+            &g_notificationClient);
+        if (FAILED(hr)) {
+            Log(L"RegisterEndpointNotificationCallback failed: %08X", hr);
+            g_notifyEnumerator = nullptr;
+        }
     }
 }
 
-void StartWatch(wux::FrameworkElement const& view) {
-    if (!g_watches) {
-        g_watches = new std::vector<Watch>();
+void UnregisterNotifications() {
+    if (g_notifyEnumerator) {
+        g_notifyEnumerator->UnregisterEndpointNotificationCallback(
+            &g_notificationClient);
+        g_notifyEnumerator = nullptr;
     }
-    for (auto& w : *g_watches) {
-        if (w.view.get() == view) {
+}
+
+// ===========================================================================
+// XAML helpers
+// ===========================================================================
+
+std::atomic<DWORD> g_xamlThreadId{0};
+
+template <typename T>
+T FindDescendant(wux::DependencyObject const& root,
+                 std::function<bool(T const&)> const& match, int depth = 0) {
+    if (!root || depth > 60) {
+        return nullptr;
+    }
+    if (auto t = root.try_as<T>(); t && match(t)) {
+        return t;
+    }
+    int n = wuxm::VisualTreeHelper::GetChildrenCount(root);
+    for (int i = 0; i < n; i++) {
+        if (auto found = FindDescendant<T>(
+                wuxm::VisualTreeHelper::GetChild(root, i), match, depth + 1)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+wux::FrameworkElement FindByName(wux::DependencyObject const& root,
+                                 std::wstring_view name) {
+    return FindDescendant<wux::FrameworkElement>(
+        root, [&](wux::FrameworkElement const& e) { return e.Name() == name; });
+}
+
+template <typename T>
+void ForEachDescendant(wux::DependencyObject const& root,
+                       std::function<void(T const&)> const& fn, int depth = 0) {
+    if (!root || depth > 60) {
+        return;
+    }
+    if (auto t = root.try_as<T>()) {
+        fn(t);
+    }
+    int n = wuxm::VisualTreeHelper::GetChildrenCount(root);
+    for (int i = 0; i < n; i++) {
+        ForEachDescendant<T>(wuxm::VisualTreeHelper::GetChild(root, i), fn,
+                             depth + 1);
+    }
+}
+
+template <typename T>
+T FindAncestor(wux::DependencyObject const& from, int maxUp = 20) {
+    auto node = from ? wuxm::VisualTreeHelper::GetParent(from) : nullptr;
+    for (int i = 0; node && i < maxUp; i++) {
+        if (auto t = node.try_as<T>()) {
+            return t;
+        }
+        node = wuxm::VisualTreeHelper::GetParent(node);
+    }
+    return nullptr;
+}
+
+bool RemoveFromParent(wux::UIElement const& element) {
+    if (!element) {
+        return false;
+    }
+    auto parent = wuxm::VisualTreeHelper::GetParent(element)
+                      .try_as<wuxc::Panel>();
+    if (!parent) {
+        return false;
+    }
+    uint32_t index;
+    if (parent.Children().IndexOf(element, index)) {
+        parent.Children().RemoveAt(index);
+        return true;
+    }
+    return false;
+}
+
+// Every event handler and property callback the mod registers on a system
+// element goes through here, so all of them can be removed before the DLL
+// is unloaded: a delegate released after that would call into freed code.
+struct Undo {
+    winrt::weak_ref<wux::DependencyObject> target;
+    std::function<void(wux::DependencyObject const&)> fn;
+};
+std::vector<Undo>* g_undo = nullptr;
+
+void Track(wux::DependencyObject const& target,
+           std::function<void(wux::DependencyObject const&)> fn) {
+    if (!g_undo) {
+        g_undo = new std::vector<Undo>();
+    }
+    g_undo->push_back(Undo{winrt::make_weak(target), std::move(fn)});
+}
+
+void RunAllUndo() {
+    if (!g_undo) {
+        return;
+    }
+    // Last registered first, like a destructor.
+    for (auto it = g_undo->rbegin(); it != g_undo->rend(); ++it) {
+        try {
+            if (auto t = it->target.get()) {
+                it->fn(t);
+            }
+        } catch (...) {
+            Log(L"undo threw: %08X", winrt::to_hresult());
+        }
+    }
+    delete g_undo;
+    g_undo = nullptr;
+}
+
+void PruneUndo() {
+    if (!g_undo) {
+        return;
+    }
+    std::erase_if(*g_undo, [](Undo const& u) { return !u.target.get(); });
+}
+
+// ===========================================================================
+// The sound page
+// ===========================================================================
+
+constexpr wchar_t kTag[] = L"CustomSoundPanel";
+constexpr wchar_t kGlyphView[] = L"\uE890";
+constexpr wchar_t kGlyphHide[] = L"\uED1A";
+constexpr wchar_t kGlyphSpeaker[] = L"\uE7F5";
+constexpr wchar_t kGlyphMic[] = L"\uE720";
+
+struct Section {
+    EDataFlow flow = eRender;
+    bool showDisabled = false;
+    wuxc::Grid header{nullptr};          // our title row with the eye button
+    wuxc::Button eye{nullptr};
+    wuxc::ListView list{nullptr};        // our rows (input: all; output: disabled)
+};
+
+struct Page {
+    winrt::weak_ref<wux::FrameworkElement> page;
+    winrt::weak_ref<wuxc::StackPanel> outputStack;
+    winrt::weak_ref<wuxc::ListView> outputList;   // the system's own list
+    winrt::weak_ref<wux::FrameworkElement> outputTitle;
+    winrt::weak_ref<wux::FrameworkElement> spatialContainer;
+    winrt::weak_ref<wuxc::StackPanel> spatialStack;
+
+    // Styles taken from the system's elements so ours look the same.
+    wux::Style titleStyle{nullptr};
+    wux::Thickness titleMargin{};
+    double titleFontSize = 0;
+    wux::Style listStyle{nullptr};
+    wux::Style itemStyle{nullptr};
+    wux::Thickness listMargin{}, listPadding{};
+    wux::Style rowTextStyle{nullptr};
+    double rowTextSize = 0;
+    wuxm::FontFamily iconFont{nullptr};
+    double iconSize = 16;
+
+    Section output, input;
+    Section& Of(EDataFlow flow) { return flow == eRender ? output : input; }
+    wuxc::StackPanel inputSection{nullptr};
+    winrt::weak_ref<wf::IInspectable> frameContent;  // what #L2Frame shows
+    winrt::weak_ref<wuxc::ScrollViewer> scroller;     // #ListContent
+    std::vector<winrt::weak_ref<wux::UIElement>> collapsed;  // to restore
+    std::vector<wux::UIElement> added;                       // to remove
+};
+Page* g_page = nullptr;
+Snapshot g_snapshot;
+
+wux::DispatcherTimer g_timer{nullptr};
+std::vector<winrt::weak_ref<wux::FrameworkElement>>* g_roots = nullptr;
+
+void Rebuild();
+
+void Collapse(wux::UIElement const& element) {
+    if (!element) {
+        return;
+    }
+    if (element.Visibility() != wux::Visibility::Collapsed) {
+        element.Visibility(wux::Visibility::Collapsed);
+    }
+    for (auto const& w : g_page->collapsed) {
+        if (w.get() == element) {
             return;
         }
     }
-    Log(L"view found: %ls, starting watch",
-           winrt::get_class_name(view).c_str());
-    g_watches->push_back(Watch{winrt::make_weak(view), nullptr, L""});
-    size_t index = g_watches->size() - 1;
-    auto timer = wux::DispatcherTimer();
-    timer.Interval(std::chrono::milliseconds(500));
-    timer.Tick([index](wf::IInspectable const&, wf::IInspectable const&) {
-        try {
-            if (g_watches && index < g_watches->size()) {
-                Tick((*g_watches)[index]);
+    g_page->collapsed.push_back(winrt::make_weak(element));
+    // The page sets it back when its data changes; keep it collapsed.
+    auto token = element.RegisterPropertyChangedCallback(
+        wux::UIElement::VisibilityProperty(),
+        [](wux::DependencyObject const& sender, wux::DependencyProperty const&) {
+            auto e = sender.as<wux::UIElement>();
+            if (g_page && e.Visibility() != wux::Visibility::Collapsed) {
+                e.Visibility(wux::Visibility::Collapsed);
             }
-        } catch (...) {
-            Log(L"tick threw %08X", winrt::to_hresult());
-        }
+        });
+    Track(element, [token](wux::DependencyObject const& o) {
+        auto e = o.as<wux::UIElement>();
+        e.UnregisterPropertyChangedCallback(
+            wux::UIElement::VisibilityProperty(), token);
+        e.Visibility(wux::Visibility::Visible);
     });
-    (*g_watches)[index].timer = timer;
-    timer.Start();
-
-    if (!g_devicesLogged) {
-        g_devicesLogged = true;
-        LogDevices();
-    }
 }
 
-void StopWatches() {
-    if (!g_watches) {
+wuxc::TextBlock Glyph(std::wstring_view glyph, double size) {
+    wuxc::TextBlock t;
+    t.Text(glyph);
+    if (g_page->iconFont) {
+        t.FontFamily(g_page->iconFont);
+    } else {
+        t.FontFamily(wuxm::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
+    }
+    t.FontSize(size);
+    t.VerticalAlignment(wux::VerticalAlignment::Center);
+    t.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    return t;
+}
+
+wuxc::Button IconButton(std::wstring_view glyph, std::wstring_view tip) {
+    wuxc::Button b;
+    b.Content(Glyph(glyph, 14));
+    b.Width(32);
+    b.Height(32);
+    b.Padding(wux::Thickness{0, 0, 0, 0});
+    b.BorderThickness(wux::Thickness{0, 0, 0, 0});
+    b.Background(wuxm::SolidColorBrush(winrt::Windows::UI::Colors::Transparent()));
+    b.VerticalAlignment(wux::VerticalAlignment::Center);
+    wuxc::ToolTipService::SetToolTip(b, winrt::box_value(winrt::hstring{tip}));
+    wux::Automation::AutomationProperties::SetName(b, tip);
+    return b;
+}
+
+// The on/off switch shown in "show disabled" mode.
+wuxc::ToggleSwitch MakeToggle(std::wstring const& id, std::wstring const& name,
+                              bool on) {
+    wuxc::ToggleSwitch t;
+    t.IsOn(on);
+    t.OnContent(winrt::box_value(L""));
+    t.OffContent(winrt::box_value(L""));
+    t.MinWidth(0);
+    t.Margin(wux::Thickness{8, -8, -12, -8});
+    t.VerticalAlignment(wux::VerticalAlignment::Center);
+    t.HorizontalAlignment(wux::HorizontalAlignment::Right);
+    wux::Automation::AutomationProperties::SetName(t, L"Enabled: " + name);
+    // Set before the handler is attached: Toggled also fires for code.
+    t.Toggled([id](wf::IInspectable const& sender, wf::IInspectable const&) {
+        auto ts = sender.as<wuxc::ToggleSwitch>();
+        SetEnabled(id, ts.IsOn());
+        g_devicesDirty = true;
+    });
+    return t;
+}
+
+void ShowDeviceMenu(wux::UIElement const& anchor, Device const& device,
+                    EDataFlow flow, wux::Input::RightTappedRoutedEventArgs const& args) {
+    wuxc::MenuFlyout menu;
+    std::wstring id = device.id;
+    if (device.active) {
+        if (g_snapshot.Default(flow) != id) {
+            wuxc::MenuFlyoutItem item;
+            item.Text(L"Set as default device");
+            item.Click([id](auto&&, auto&&) {
+                SetDefault(id, {eConsole, eMultimedia, eCommunications});
+                g_devicesDirty = true;
+            });
+            menu.Items().Append(item);
+        }
+        if (g_settings.allowDisable) {
+            wuxc::MenuFlyoutItem item;
+            item.Text(L"Disable device");
+            item.Click([id](auto&&, auto&&) {
+                SetEnabled(id, false);
+                g_devicesDirty = true;
+            });
+            menu.Items().Append(item);
+        }
+    } else if (g_settings.allowDisable) {
+        wuxc::MenuFlyoutItem item;
+        item.Text(L"Enable device");
+        item.Click([id](auto&&, auto&&) {
+            SetEnabled(id, true);
+            g_devicesDirty = true;
+        });
+        menu.Items().Append(item);
+    }
+    if (menu.Items().Size() == 0) {
         return;
     }
-    for (auto& w : *g_watches) {
-        if (w.timer) {
-            w.timer.Stop();
-        }
-    }
-    delete g_watches;
-    g_watches = nullptr;
+    // Closing the flyout drops its items, and with them these handlers,
+    // while the mod is still loaded. RunAllUndo hides any open one.
+    Track(menu, [](wux::DependencyObject const& o) {
+        o.as<wuxc::MenuFlyout>().Hide();
+    });
+    menu.ShowAt(anchor, args.GetPosition(anchor));
+    args.Handled(true);
 }
 
 // ---------------------------------------------------------------------------
-// Running code on the XAML thread (for unload)
+// The system's output list: a switch and a menu on each device
 // ---------------------------------------------------------------------------
+
+Device const* FindDevice(EDataFlow flow, std::wstring_view name) {
+    Device const* match = nullptr;
+    for (auto const& d : g_snapshot.List(flow)) {
+        if (d.active && d.name == name) {
+            if (match) {
+                return nullptr;  // two devices with the same name: unknown
+            }
+            match = &d;
+        }
+    }
+    return match;
+}
+
+void DecorateNativeOutputs() {
+    auto list = g_page->outputList.get();
+    if (!list) {
+        return;
+    }
+    ForEachDescendant<wuxc::ListViewItem>(list, [&](wuxc::ListViewItem const& item) {
+        // The row grid carries the device name as its automation name.
+        auto row = FindDescendant<wuxc::Grid>(item, [](wuxc::Grid const& g) {
+            return !wux::Automation::AutomationProperties::GetName(g).empty();
+        });
+        if (!row) {
+            return;
+        }
+        std::wstring name{wux::Automation::AutomationProperties::GetName(row)};
+        Device const* device = FindDevice(eRender, name);
+
+        // Our switch, found again by its tag so a row gets only one.
+        wuxc::ToggleSwitch toggle{nullptr};
+        for (auto child : row.Children()) {
+            if (auto t = child.try_as<wuxc::ToggleSwitch>(); t && t.Tag() &&
+                winrt::unbox_value_or<winrt::hstring>(t.Tag(), L"") == kTag) {
+                toggle = t;
+            }
+        }
+        bool wanted = device && g_page->output.showDisabled &&
+                      g_settings.allowDisable;
+        if (toggle && (!wanted || toggle.IsOn() != device->active)) {
+            RemoveFromParent(toggle);
+            toggle = nullptr;
+        }
+        if (!toggle && wanted) {
+            toggle = MakeToggle(device->id, device->name, device->active);
+            toggle.Tag(winrt::box_value(winrt::hstring{kTag}));
+            int columns = row.ColumnDefinitions().Size();
+            if (columns > 0) {
+                wuxc::Grid::SetColumn(toggle, columns - 1);
+            }
+            row.Children().Append(toggle);
+            Track(row, [weak = winrt::make_weak(toggle)](
+                           wux::DependencyObject const&) {
+                if (auto t = weak.get()) {
+                    RemoveFromParent(t);
+                }
+            });
+        }
+
+        // The right-click menu, once per item container.
+        if (winrt::unbox_value_or<winrt::hstring>(item.Tag(), L"") != kTag) {
+            item.Tag(winrt::box_value(winrt::hstring{kTag}));
+            auto token = item.RightTapped(
+                [row](wf::IInspectable const& sender,
+                      wux::Input::RightTappedRoutedEventArgs const& args) {
+                    std::wstring n{
+                        wux::Automation::AutomationProperties::GetName(row)};
+                    if (auto d = FindDevice(eRender, n)) {
+                        ShowDeviceMenu(sender.as<wux::UIElement>(), *d, eRender,
+                                       args);
+                    }
+                });
+            Track(item, [token](wux::DependencyObject const& o) {
+                auto i = o.as<wuxc::ListViewItem>();
+                i.RightTapped(token);
+                i.ClearValue(wux::FrameworkElement::TagProperty());
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Our own rows
+// ---------------------------------------------------------------------------
+
+wuxc::ListViewItem MakeRow(Device const& device, EDataFlow flow) {
+    wuxc::ListViewItem item;
+    if (g_page->itemStyle) {
+        item.Style(g_page->itemStyle);
+    }
+    item.Tag(winrt::box_value(winrt::hstring{device.id}));
+    wux::Automation::AutomationProperties::SetName(item, device.name);
+
+    wuxc::Grid grid;
+    wuxc::ColumnDefinition c0, c1, c2;
+    c0.Width(wux::GridLengthHelper::Auto());
+    c1.Width(wux::GridLengthHelper::FromValueAndType(1, wux::GridUnitType::Star));
+    c2.Width(wux::GridLengthHelper::Auto());
+    grid.ColumnDefinitions().Append(c0);
+    grid.ColumnDefinitions().Append(c1);
+    grid.ColumnDefinitions().Append(c2);
+
+    auto icon = Glyph(flow == eRender ? kGlyphSpeaker : kGlyphMic,
+                      g_page->iconSize);
+    icon.Margin(wux::Thickness{0, 0, 12, 0});
+    grid.Children().Append(icon);
+
+    wuxc::TextBlock text;
+    if (g_page->rowTextStyle) {
+        text.Style(g_page->rowTextStyle);
+    }
+    if (g_page->rowTextSize > 0) {
+        text.FontSize(g_page->rowTextSize);
+    }
+    text.Text(device.name);
+    text.TextTrimming(wux::TextTrimming::CharacterEllipsis);
+    text.VerticalAlignment(wux::VerticalAlignment::Center);
+    wuxc::Grid::SetColumn(text, 1);
+    grid.Children().Append(text);
+
+    if (!device.active) {
+        icon.Opacity(0.45);
+        text.Opacity(0.45);
+    }
+    if (g_settings.allowDisable && g_page->Of(flow).showDisabled) {
+        auto toggle = MakeToggle(device.id, device.name, device.active);
+        wuxc::Grid::SetColumn(toggle, 2);
+        grid.Children().Append(toggle);
+    }
+
+    item.Content(grid);
+    item.RightTapped([device, flow](wf::IInspectable const& sender,
+                                    wux::Input::RightTappedRoutedEventArgs const& args) {
+        ShowDeviceMenu(sender.as<wux::UIElement>(), device, flow, args);
+    });
+    return item;
+}
+
+wuxc::ListView MakeList(bool selectable) {
+    wuxc::ListView list;
+    if (g_page->listStyle) {
+        list.Style(g_page->listStyle);
+    }
+    list.Margin(g_page->listMargin);
+    list.Padding(g_page->listPadding);
+    list.SelectionMode(selectable ? wuxc::ListViewSelectionMode::Single
+                                  : wuxc::ListViewSelectionMode::None);
+    list.IsItemClickEnabled(true);
+    wux::Automation::AutomationProperties::SetName(list, L"Devices");
+    return list;
+}
+
+wuxc::Grid MakeHeader(std::wstring_view title, Section& section) {
+    wuxc::Grid header;
+    wuxc::ColumnDefinition c0, c1;
+    c0.Width(wux::GridLengthHelper::FromValueAndType(1, wux::GridUnitType::Star));
+    c1.Width(wux::GridLengthHelper::Auto());
+    header.ColumnDefinitions().Append(c0);
+    header.ColumnDefinitions().Append(c1);
+
+    wuxc::TextBlock text;
+    if (g_page->titleStyle) {
+        text.Style(g_page->titleStyle);
+    }
+    if (g_page->titleFontSize > 0) {
+        text.FontSize(g_page->titleFontSize);
+    }
+    text.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+    text.Margin(g_page->titleMargin);
+    text.Text(title);
+    text.VerticalAlignment(wux::VerticalAlignment::Center);
+    header.Children().Append(text);
+
+    section.eye = IconButton(kGlyphView, L"Show disabled devices");
+    section.eye.Margin(wux::Thickness{0, -8, 8, -8});
+    wuxc::Grid::SetColumn(section.eye, 1);
+    Section* s = &section;
+    section.eye.Click([s](auto&&, auto&&) {
+        s->showDisabled = !s->showDisabled;
+        Rebuild();
+    });
+    header.Children().Append(section.eye);
+    section.header = header;
+    return header;
+}
+
+void UpdateEye(Section& section, size_t disabledCount) {
+    if (!section.eye) {
+        return;
+    }
+    section.eye.Visibility(g_settings.allowDisable ? wux::Visibility::Visible
+                                                   : wux::Visibility::Collapsed);
+    auto glyph = section.eye.Content().as<wuxc::TextBlock>();
+    glyph.Text(section.showDisabled ? kGlyphHide : kGlyphView);
+    glyph.Opacity(section.showDisabled ? 1 : 0.6);
+    std::wstring tip = (section.showDisabled ? L"Hide disabled devices ("
+                                             : L"Show disabled devices (") +
+                       std::to_wstring(disabledCount) + L")";
+    wuxc::ToolTipService::SetToolTip(section.eye,
+                                     winrt::box_value(winrt::hstring{tip}));
+    wux::Automation::AutomationProperties::SetName(section.eye, tip);
+}
+
+void FillSection(Section& section) {
+    if (!section.list) {
+        return;
+    }
+    auto const& devices = g_snapshot.List(section.flow);
+    size_t disabled = 0;
+    auto items = section.list.Items();
+    items.Clear();
+    int selected = -1;
+    for (auto const& d : devices) {
+        if (!d.active) {
+            disabled++;
+        }
+        // The output section's active devices are the system's own list.
+        if (section.flow == eRender && d.active) {
+            continue;
+        }
+        if (!d.active && !(section.showDisabled && g_settings.allowDisable)) {
+            continue;
+        }
+        if (d.active && d.id == g_snapshot.Default(section.flow)) {
+            selected = items.Size();
+        }
+        items.Append(MakeRow(d, section.flow));
+    }
+    section.list.SelectedIndex(selected);
+    section.list.Visibility(items.Size() ? wux::Visibility::Visible
+                                         : wux::Visibility::Collapsed);
+    UpdateEye(section, disabled);
+}
+
+void Rebuild() {
+    if (!g_page) {
+        return;
+    }
+    g_snapshot = ReadSnapshot();
+    FillSection(g_page->output);
+    FillSection(g_page->input);
+    DecorateNativeOutputs();
+}
+
+// ---------------------------------------------------------------------------
+// Taking over a freshly built page
+// ---------------------------------------------------------------------------
+
+void ReleasePage() {
+    if (!g_page) {
+        return;
+    }
+    for (auto& element : g_page->added) {
+        RemoveFromParent(element);
+    }
+    delete g_page;
+    g_page = nullptr;
+}
+
+void TakeStyles(wux::FrameworkElement const& title, wuxc::ListView const& list) {
+    if (auto t = title.try_as<wuxc::TextBlock>()) {
+        g_page->titleStyle = t.Style();
+        g_page->titleMargin = t.Margin();
+        g_page->titleFontSize = t.FontSize();
+    }
+    if (list) {
+        g_page->listStyle = list.Style();
+        g_page->listMargin = list.Margin();
+        g_page->listPadding = list.Padding();
+        g_page->itemStyle = list.ItemContainerStyle();
+        if (auto item = FindDescendant<wuxc::ListViewItem>(
+                list, [](auto const&) { return true; })) {
+            if (!g_page->itemStyle) {
+                g_page->itemStyle = item.Style();
+            }
+            if (auto text = FindByName(item, L"TitleText").try_as<wuxc::TextBlock>()) {
+                g_page->rowTextStyle = text.Style();
+                g_page->rowTextSize = text.FontSize();
+            }
+            // The first TextBlock of the row is the device icon.
+            if (auto icon = FindDescendant<wuxc::TextBlock>(
+                    item, [](wuxc::TextBlock const& t) {
+                        return t.Text().size() == 1 && t.Text()[0] >= 0xE000;
+                    })) {
+                g_page->iconFont = icon.FontFamily();
+                g_page->iconSize = icon.FontSize();
+            }
+        }
+    }
+    Log(L"styles: title %ls, list %ls, item %ls, row text %ls, icon %ls",
+           g_page->titleStyle ? L"yes" : L"no",
+           g_page->listStyle ? L"yes" : L"no",
+           g_page->itemStyle ? L"yes" : L"no",
+           g_page->rowTextStyle ? L"yes" : L"no",
+           g_page->iconFont ? L"yes" : L"no");
+}
+
+void Insert(wuxc::Panel const& panel, wux::UIElement const& element,
+            uint32_t index) {
+    auto children = panel.Children();
+    if (index > children.Size()) {
+        index = children.Size();
+    }
+    children.InsertAt(index, element);
+    g_page->added.push_back(element);
+}
+
+bool TakeOverPage(wux::FrameworkElement const& pageRoot) {
+    auto outputTitle = FindByName(pageRoot, L"OutputGroupTitle");
+    if (!outputTitle) {
+        return false;
+    }
+    auto outputStack = wuxm::VisualTreeHelper::GetParent(outputTitle)
+                           .try_as<wuxc::StackPanel>();
+    auto outputList =
+        FindByName(pageRoot, L"ListWithOutputGroupTitle").try_as<wuxc::ListView>();
+    if (!outputStack || !outputList) {
+        Log(L"sound page: output title found, but not its panel/list");
+        return false;
+    }
+
+    ReleasePage();
+    g_page = new Page();
+    g_page->page = winrt::make_weak(pageRoot);
+    g_page->outputStack = winrt::make_weak(outputStack);
+    g_page->outputList = winrt::make_weak(outputList);
+    g_page->outputTitle = winrt::make_weak(outputTitle);
+    g_page->output.flow = eRender;
+    g_page->input.flow = eCapture;
+    TakeStyles(outputTitle, outputList);
+
+    // Spatial sound: its group is the ContentPresenter one level under the
+    // page's group list.
+    wux::FrameworkElement spatialContainer{nullptr};
+    wuxc::StackPanel spatialStack{nullptr};
+    if (auto spatialTitle = FindByName(pageRoot, L"SpatialGroupTitle")) {
+        spatialStack = wuxm::VisualTreeHelper::GetParent(spatialTitle)
+                           .try_as<wuxc::StackPanel>();
+        wux::DependencyObject node = spatialTitle;
+        for (int i = 0; i < 20 && node; i++) {
+            auto parent = wuxm::VisualTreeHelper::GetParent(node);
+            if (parent && parent.try_as<wuxc::StackPanel>() &&
+                node.try_as<wuxc::ContentPresenter>() &&
+                FindAncestor<wuxc::ItemsControl>(node) &&
+                !FindAncestor<wuxc::GridViewItem>(node)) {
+                spatialContainer = node.as<wux::FrameworkElement>();
+                break;
+            }
+            node = parent;
+        }
+    }
+    g_page->spatialContainer = winrt::make_weak(spatialContainer);
+    g_page->spatialStack = winrt::make_weak(spatialStack);
+
+    // Output: our title row (with the eye) replaces the system's title, and
+    // the disabled devices go right under the system's list.
+    uint32_t titleIndex = 0;
+    outputStack.Children().IndexOf(outputTitle, titleIndex);
+    Insert(outputStack, MakeHeader(L"Output device", g_page->output), titleIndex);
+    Collapse(outputTitle);
+    uint32_t listIndex = 0;
+    outputStack.Children().IndexOf(outputList, listIndex);
+    g_page->output.list = MakeList(false);
+    Insert(outputStack, g_page->output.list, listIndex + 1);
+
+    // Input: in the Spatial sound slot when that is hidden (it keeps the
+    // page's spacing and separators), otherwise under the output section.
+    if (g_settings.showInputDevices) {
+        wuxc::StackPanel section;
+        section.Children().Append(MakeHeader(L"Input device", g_page->input));
+        g_page->input.list = MakeList(true);
+        section.Children().Append(g_page->input.list);
+        g_page->input.list.ItemClick(
+            [](wf::IInspectable const&, wuxc::ItemClickEventArgs const& args) {
+                auto item = args.ClickedItem().try_as<wuxc::ListViewItem>();
+                if (!item) {
+                    return;
+                }
+                std::wstring id{winrt::unbox_value_or<winrt::hstring>(item.Tag(), L"")};
+                for (auto const& d : g_snapshot.inputs) {
+                    if (d.id == id && d.active) {
+                        // Like the system's output list: both roles.
+                        SetDefault(id, {eConsole, eMultimedia, eCommunications});
+                        g_devicesDirty = true;
+                    }
+                }
+            });
+        g_page->inputSection = section;
+        if (g_settings.hideSpatialSound && spatialStack) {
+            for (auto child : spatialStack.Children()) {
+                Collapse(child);
+            }
+            Insert(spatialStack, section, spatialStack.Children().Size());
+        } else {
+            section.Margin(wux::Thickness{0, 12, 0, 0});
+            Insert(outputStack, section, outputStack.Children().Size());
+        }
+    } else if (g_settings.hideSpatialSound && spatialContainer) {
+        Collapse(spatialContainer);
+    }
+
+    Log(L"sound page: taken over (spatial %ls, input %ls)",
+           spatialStack ? L"found" : L"not found",
+           g_settings.showInputDevices ? L"shown" : L"off");
+    Rebuild();
+    g_devicesDirty = false;
+    Log(L"devices: outputs %zu, inputs %zu",
+           g_snapshot.outputs.size(), g_snapshot.inputs.size());
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The page's height
+// ---------------------------------------------------------------------------
+//
+// Second-level pages are shown in #L2Frame, whose Height the system sets to
+// the main page's; what does not fit scrolls in #ListContent. While the
+// sound page is in it, the frame grows by what does not fit, up to
+// pageHeight percent of the system's height; for other pages and on unload
+// the system's value comes back. XAML thread.
+
+struct Stretch {
+    winrt::weak_ref<wuxc::ContentControl> frame;  // the one with our callback
+    double native = 0;   // the system's height, 0 if none seen yet
+    double ours = 0;     // what we set, 0 if not stretched
+    bool setting = false;
+};
+Stretch g_stretch;
+
+double MaxHeight(wuxc::ContentControl const& frame) {
+    double h = g_stretch.native * g_settings.pageHeight / 100.0;
+    // Leave room for the rest of the flyout above and below the frame.
+    if (auto xamlRoot = frame.XamlRoot()) {
+        double limit = xamlRoot.Size().Height - 120;
+        if (limit > g_stretch.native && h > limit) {
+            h = limit;
+        }
+    }
+    return h;
+}
+
+void SetFrameHeight(wuxc::ContentControl const& frame, double h) {
+    g_stretch.setting = true;
+    frame.Height(h);
+    g_stretch.setting = false;
+}
+
+void WatchFrame(wuxc::ContentControl const& frame) {
+    if (g_stretch.frame.get() == frame) {
+        return;
+    }
+    g_stretch = Stretch{};
+    g_stretch.frame = winrt::make_weak(frame);
+    // The system sets the height again (resolution, scale, its own pages):
+    // remember its value and keep ours on top while stretched.
+    auto token = frame.RegisterPropertyChangedCallback(
+        wux::FrameworkElement::HeightProperty(),
+        [](wux::DependencyObject const& sender, wux::DependencyProperty const&) {
+            auto f = sender.as<wuxc::ContentControl>();
+            if (g_stretch.setting || g_stretch.frame.get() != f) {
+                return;
+            }
+            double h = f.Height();
+            if (!(h > 0)) {
+                return;  // NaN: auto height
+            }
+            g_stretch.native = h;
+            if (g_stretch.ours > 0) {
+                g_stretch.ours =
+                    std::clamp(g_stretch.ours, h, std::max(h, MaxHeight(f)));
+                SetFrameHeight(f, g_stretch.ours);
+            }
+        });
+    Track(frame, [token](wux::DependencyObject const& o) {
+        auto f = o.as<wuxc::ContentControl>();
+        f.UnregisterPropertyChangedCallback(
+            wux::FrameworkElement::HeightProperty(), token);
+        if (g_stretch.ours > 0 && g_stretch.native > 0) {
+            SetFrameHeight(f, g_stretch.native);
+            Log(L"page height: back to %.0f", g_stretch.native);
+        }
+        g_stretch = Stretch{};
+    });
+}
+
+// Runs on every layout pass: after one, the frame's ActualHeight and the
+// scroller's viewport agree, so the frame's height plus what does not fit
+// is what the page needs. Once set, the result is stable.
+void UpdateStretch(wuxc::ContentControl const& frame, bool soundShown) {
+    WatchFrame(frame);
+    auto scroller = soundShown && g_page && g_settings.pageHeight > 100
+                        ? g_page->scroller.get()
+                        : nullptr;
+    if (!scroller) {
+        if (g_stretch.ours > 0) {
+            g_stretch.ours = 0;
+            SetFrameHeight(frame, g_stretch.native);
+            Log(L"page height: back to %.0f", g_stretch.native);
+        }
+        return;
+    }
+    if (g_stretch.ours <= 0) {
+        double h = frame.Height();
+        if (!(h > 0)) {
+            return;  // auto height: nothing to grow from
+        }
+        g_stretch.native = h;
+        g_stretch.ours = h;
+    }
+    // The content's own height: the extent never gets smaller than the
+    // viewport, so it would not show the room left over when rows go away.
+    auto content = scroller.Content().try_as<wux::UIElement>();
+    if (!content) {
+        return;
+    }
+    double needed = frame.ActualHeight() + content.DesiredSize().Height -
+                    scroller.ViewportHeight();
+    double h = std::clamp(needed, g_stretch.native,
+                          std::max(g_stretch.native, MaxHeight(frame)));
+    if (std::abs(h - g_stretch.ours) < 1) {
+        return;
+    }
+    g_stretch.ours = h;
+    SetFrameHeight(frame, h);
+    Log(L"page height: %.0f (system %.0f)", h, g_stretch.native);
+}
+
+// The frame that shows second-level pages (#L2Frame) and what it showed when
+// last looked at. XAML thread.
+winrt::weak_ref<wuxc::ContentControl> g_frame;
+winrt::weak_ref<wf::IInspectable> g_frameContent;
+int g_attempts = 0;
+ULONGLONG g_lastFrameSearch = 0;
+
+// Called from LayoutUpdated, which fires on every layout pass: the common
+// path is a property read and a pointer compare, the tree is only walked
+// when the frame's page changed and until the page's lists have appeared.
+void CheckRoot(wux::FrameworkElement const& root) {
+    auto frame = g_frame.get();
+    if (!frame) {
+        ULONGLONG now = GetTickCount64();
+        if (now - g_lastFrameSearch < 500) {
+            return;
+        }
+        g_lastFrameSearch = now;
+        frame = FindByName(root, L"L2Frame").try_as<wuxc::ContentControl>();
+        if (!frame) {
+            return;
+        }
+        Log(L"page frame found");
+        g_frame = winrt::make_weak(frame);
+    }
+    auto content = frame.Content();
+    bool visible = frame.Visibility() == wux::Visibility::Visible;
+    UpdateStretch(frame, content && visible && g_page &&
+                             content == g_page->frameContent.get());
+    if (!content || !visible) {
+        return;
+    }
+    if (content != g_frameContent.get()) {
+        g_frameContent = winrt::make_weak(content);
+        g_attempts = 0;
+    } else if (g_attempts < 0 || g_attempts > 60) {
+        return;  // taken over, or not a sound page
+    }
+    g_attempts++;
+    auto pageWindow = FindByName(content.try_as<wux::DependencyObject>(),
+                                 L"PageWindow");
+    if (pageWindow && FindByName(pageWindow, L"OutputGroupTitle") &&
+        TakeOverPage(pageWindow)) {
+        g_attempts = -1;
+        g_page->frameContent = winrt::make_weak(content);
+        g_page->scroller = winrt::make_weak(
+            FindByName(pageWindow, L"ListContent").try_as<wuxc::ScrollViewer>());
+        UpdateStretch(frame, true);
+    }
+}
+
+void OnTimer() {
+    if (!g_page) {
+        return;
+    }
+    auto page = g_page->page.get();
+    if (!page) {
+        ReleasePage();
+        PruneUndo();
+        return;
+    }
+    if (g_devicesDirty.exchange(false)) {
+        Rebuild();
+    } else {
+        // Recycled or new item containers in the system's list.
+        DecorateNativeOutputs();
+    }
+}
+
+void AttachRoot(wux::FrameworkElement const& anyElement) {
+    auto xamlRoot = anyElement.XamlRoot();
+    auto root = xamlRoot ? xamlRoot.Content().try_as<wux::FrameworkElement>()
+                         : nullptr;
+    if (!root) {
+        return;
+    }
+    if (!g_roots) {
+        g_roots = new std::vector<winrt::weak_ref<wux::FrameworkElement>>();
+    }
+    for (auto const& r : *g_roots) {
+        if (r.get() == root) {
+            return;
+        }
+    }
+    g_roots->push_back(winrt::make_weak(root));
+    g_xamlThreadId = GetCurrentThreadId();
+    Log(L"attached to %ls", winrt::get_class_name(root).c_str());
+
+    auto weakRoot = winrt::make_weak(root);
+    auto token = root.LayoutUpdated([weakRoot](auto&&, auto&&) {
+        try {
+            if (auto r = weakRoot.get()) {
+                CheckRoot(r);
+            }
+        } catch (...) {
+            Log(L"CheckRoot threw: %08X", winrt::to_hresult());
+        }
+    });
+    Track(root, [token](wux::DependencyObject const& o) {
+        o.as<wux::FrameworkElement>().LayoutUpdated(token);
+    });
+
+    if (!g_timer) {
+        RegisterNotifications();
+        g_timer = wux::DispatcherTimer();
+        g_timer.Interval(std::chrono::milliseconds(250));
+        g_timer.Tick([](auto&&, auto&&) {
+            try {
+                OnTimer();
+            } catch (...) {
+                Log(L"timer threw: %08X", winrt::to_hresult());
+            }
+        });
+        g_timer.Start();
+    }
+    CheckRoot(root);
+}
+
+void CleanupOnXamlThread() {
+    if (g_timer) {
+        g_timer.Stop();
+        g_timer = nullptr;
+    }
+    RunAllUndo();
+    ReleasePage();
+    delete g_roots;
+    g_roots = nullptr;
+    UnregisterNotifications();
+}
+
+// ===========================================================================
+// Running code on the XAML thread (for settings changes and unload)
+// ===========================================================================
 
 BOOL CALLBACK FirstThreadWindow(HWND hwnd, LPARAM lParam) {
     *reinterpret_cast<HWND*>(lParam) = hwnd;
@@ -415,7 +1380,7 @@ bool RunOnXamlThread(std::function<void()> fn) {
     };
     DWORD threadId = g_xamlThreadId.load();
     if (!threadId) {
-        return true;
+        return true;  // never attached: nothing to do
     }
     HWND target = nullptr;
     EnumThreadWindows(threadId, FirstThreadWindow,
@@ -435,6 +1400,8 @@ bool RunOnXamlThread(std::function<void()> fn) {
                         try {
                             (*param->fn)();
                         } catch (...) {
+                            Log(L"marshalled call threw: %08X",
+                                   winrt::to_hresult());
                         }
                     }
                 }
@@ -451,25 +1418,30 @@ bool RunOnXamlThread(std::function<void()> fn) {
     return param.ran;
 }
 
-// ---------------------------------------------------------------------------
-// Discovery: ControlCenterView::OnGotFocus in ControlCenter.dll
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// Discovery
+// ===========================================================================
+//
+// ControlCenter.dll's ControlCenterView::OnGotFocus override. The linker
+// folded it with the same override of other ControlCenter classes, so `this`
+// may be any of them; all that is used is the XAML root it lives in.
+
+std::atomic<bool> g_discoveryHooked{false};
 
 using OnGotFocus_t = int(WINAPI*)(void* pThis, void* args);
-OnGotFocus_t ControlCenterView_OnGotFocus_Original;
+OnGotFocus_t OnGotFocus_Original;
 
-int WINAPI ControlCenterView_OnGotFocus_Hook(void* pThis, void* args) {
-    int ret = ControlCenterView_OnGotFocus_Original(pThis, args);
+int WINAPI OnGotFocus_Hook(void* pThis, void* args) {
+    int ret = OnGotFocus_Original(pThis, args);
     try {
-        wux::FrameworkElement view{nullptr};
+        wux::FrameworkElement element{nullptr};
         static_cast<::IUnknown*>(pThis)->QueryInterface(
-            winrt::guid_of<wux::FrameworkElement>(), winrt::put_abi(view));
-        if (view) {
-            g_xamlThreadId.store(GetCurrentThreadId());
-            StartWatch(view);
+            winrt::guid_of<wux::FrameworkElement>(), winrt::put_abi(element));
+        if (element) {
+            AttachRoot(element);
         }
     } catch (...) {
-        Log(L"OnGotFocus hook threw %08X", winrt::to_hresult());
+        Log(L"OnGotFocus hook threw: %08X", winrt::to_hresult());
     }
     return ret;
 }
@@ -481,12 +1453,12 @@ void InstallDiscoveryHooks(HMODULE controlCenter, bool applyNow) {
     WindhawkUtils::SYMBOL_HOOK hooks[] = {
         {
             {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::ControlCenter::implementation::ControlCenterView,struct winrt::Windows::UI::Xaml::Controls::IControlOverrides>::OnGotFocus(void *))"},
-            &ControlCenterView_OnGotFocus_Original,
-            ControlCenterView_OnGotFocus_Hook,
+            &OnGotFocus_Original,
+            OnGotFocus_Hook,
         },
     };
     if (!WindhawkUtils::HookSymbols(controlCenter, hooks, ARRAYSIZE(hooks))) {
-        Log(L"ControlCenterView::OnGotFocus not found");
+        Log(L"ControlCenterView::OnGotFocus not found; the mod is inactive");
         return;
     }
     if (applyNow && !Wh_ApplyHookOperations()) {
@@ -514,6 +1486,7 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR path, HANDLE file, DWORD flags) {
     HMODULE result = LoadLibraryExW_Original(path, file, flags);
     if (result && path && !g_discoveryHooked.load() &&
         IsControlCenterDll(path)) {
+        // By name, not the returned handle: a data-file mapping is not code.
         if (HMODULE module = GetModuleHandleW(L"ControlCenter.dll")) {
             InstallDiscoveryHooks(module, true);
         }
@@ -525,14 +1498,12 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR path, HANDLE file, DWORD flags) {
 
 BOOL Wh_ModInit() {
     Log(L">");
-    g_maxDumps = Wh_GetIntSetting(L"maxDumps");
-    if (g_maxDumps <= 0) {
-        g_maxDumps = 40;
-    }
+    ReadSettings();
     if (HMODULE module = GetModuleHandleW(L"ControlCenter.dll")) {
         InstallDiscoveryHooks(module, false);
         return TRUE;
     }
+    // Loaded by WinRT activation the first time Quick Settings opens.
     HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll");
     auto target = kernelBase ? reinterpret_cast<LoadLibraryExW_t>(
                                    GetProcAddress(kernelBase, "LoadLibraryExW"))
@@ -556,15 +1527,17 @@ void Wh_ModAfterInit() {
 void Wh_ModUninit() {
     Log(L">");
     for (int attempt = 0; attempt < 25; attempt++) {
-        if (RunOnXamlThread(&StopWatches)) {
+        if (RunOnXamlThread(&CleanupOnXamlThread)) {
+            Log(L"restored");
             return;
         }
         Sleep(200);
     }
-    Log(L"could not reach the XAML thread to stop the watch");
+    Log(L"could not reach the XAML thread; the page may keep the changes");
 }
 
 BOOL Wh_ModSettingsChanged(BOOL* bReload) {
+    // The page is rebuilt from scratch with the new settings.
     *bReload = TRUE;
     return TRUE;
 }
