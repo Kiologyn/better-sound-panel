@@ -115,10 +115,6 @@ namespace {
 // ===========================================================================
 // Log
 // ===========================================================================
-//
-// Wh_Log, and for development a copy in %TEMP%\better-sound-panel.log: only
-// when that file already exists, so users never get one. The shared
-// debug-output reader can be taken by another tool; the file cannot.
 
 void Log(const wchar_t* format, ...) {
     wchar_t buf[1024];
@@ -127,32 +123,6 @@ void Log(const wchar_t* format, ...) {
     _vsnwprintf_s(buf, _TRUNCATE, format, args);
     va_end(args);
     Wh_Log(L"%ls", buf);
-
-    wchar_t path[MAX_PATH];
-    DWORD n = GetTempPathW(MAX_PATH, path);
-    if (!n || n > MAX_PATH - 32) {
-        return;
-    }
-    wcscat_s(path, L"better-sound-panel.log");
-    HANDLE file = CreateFileW(path, FILE_APPEND_DATA,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return;
-    }
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    wchar_t line[1100];
-    swprintf_s(line, L"%02u:%02u:%02u.%03u %ls\r\n", t.wHour, t.wMinute,
-               t.wSecond, t.wMilliseconds, buf);
-    char utf8[3300];
-    int len = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8),
-                                  nullptr, nullptr);
-    if (len > 1) {
-        DWORD written;
-        WriteFile(file, utf8, len - 1, &written, nullptr);
-    }
-    CloseHandle(file);
 }
 
 // ===========================================================================
