@@ -36,7 +36,8 @@ changes and adds elements instead of replacing it.
   they open, also from the tray, and close as soon as another window
   takes it.
 - **Taller page**: the page grows with its devices, up to twice the
-  height of the main Quick Settings page, before it starts to scroll.
+  height of the main Quick Settings page, before it starts to scroll. It
+  shrinks again when there is less to show.
 
 Everything comes back as it was when the mod is disabled.
 */
@@ -2054,6 +2055,69 @@ bool IsControlCenterDll(LPCWSTR path) {
            _wcsicmp(name, L"ControlCenter") == 0;
 }
 
+// In a starting ShellHost, ControlCenter.dll is loaded first and its
+// ControlCenterMain then calls CoInitializeSecurity, which fails (and takes
+// the process down) if COM has been used before it. Looking up symbols
+// does, so the hooks wait for that call; if it never comes (COM security
+// was set up already), they are installed a few seconds later.
+std::atomic<bool> g_comSecurityDone{false};
+HANDLE g_fallbackStop = nullptr;
+HANDLE g_fallbackThread = nullptr;
+std::atomic<bool> g_fallbackStarted{false};
+
+void InstallWhenSafe() {
+    if (g_discoveryHooked.load()) {
+        return;
+    }
+    HMODULE module = GetModuleHandleW(L"ControlCenter.dll");
+    if (!module) {
+        return;
+    }
+    if (g_comSecurityDone.load()) {
+        InstallDiscoveryHooks(module, true);
+        return;
+    }
+    // Called from the loader hook and from Wh_ModAfterInit: one thread only.
+    if (!g_fallbackStop || g_fallbackStarted.exchange(true)) {
+        return;
+    }
+    Log(L"ControlCenter.dll loaded: waiting for its COM setup");
+    g_fallbackThread = CreateThread(
+        nullptr, 0,
+        [](void*) -> DWORD {
+            if (WaitForSingleObject(g_fallbackStop, 5000) == WAIT_TIMEOUT &&
+                !g_discoveryHooked.load()) {
+                Log(L"no COM setup seen: hooking now");
+                g_comSecurityDone = true;
+                InstallWhenSafe();
+            }
+            return 0;
+        },
+        nullptr, 0, nullptr);
+}
+
+using CoInitializeSecurity_t = decltype(&CoInitializeSecurity);
+CoInitializeSecurity_t CoInitializeSecurity_Original;
+
+HRESULT WINAPI CoInitializeSecurity_Hook(PSECURITY_DESCRIPTOR desc,
+                                         LONG authCount,
+                                         SOLE_AUTHENTICATION_SERVICE* auth,
+                                         void* reserved1,
+                                         DWORD authnLevel,
+                                         DWORD impLevel,
+                                         void* authList,
+                                         DWORD capabilities,
+                                         void* reserved3) {
+    HRESULT hr = CoInitializeSecurity_Original(
+        desc, authCount, auth, reserved1, authnLevel, impLevel, authList,
+        capabilities, reserved3);
+    if (!g_comSecurityDone.exchange(true)) {
+        Log(L"COM setup done (%08X)", hr);
+        InstallWhenSafe();
+    }
+    return hr;
+}
+
 using LoadLibraryExW_t = decltype(&LoadLibraryExW);
 LoadLibraryExW_t LoadLibraryExW_Original;
 
@@ -2062,9 +2126,7 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR path, HANDLE file, DWORD flags) {
     if (result && path && !g_discoveryHooked.load() &&
         IsControlCenterDll(path)) {
         // By name, not the returned handle: a data-file mapping is not code.
-        if (HMODULE module = GetModuleHandleW(L"ControlCenter.dll")) {
-            InstallDiscoveryHooks(module, true);
-        }
+        InstallWhenSafe();
     }
     return result;
 }
@@ -2072,7 +2134,7 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR path, HANDLE file, DWORD flags) {
 }  // namespace
 
 BOOL Wh_ModInit() {
-    Log(L">");
+    Log(L"init");
     ReadSettings();
     if (HMODULE module = GetModuleHandleW(L"ControlCenter.dll")) {
         InstallDiscoveryHooks(module, false);
@@ -2088,19 +2150,34 @@ BOOL Wh_ModInit() {
                                        &LoadLibraryExW_Original);
         Log(L"waiting for ControlCenter.dll");
     }
+    HMODULE combase = LoadLibraryW(L"combase.dll");
+    auto coSecurity = combase ? reinterpret_cast<CoInitializeSecurity_t>(
+                                    GetProcAddress(combase, "CoInitializeSecurity"))
+                              : nullptr;
+    if (coSecurity) {
+        WindhawkUtils::SetFunctionHook(coSecurity, CoInitializeSecurity_Hook,
+                                       &CoInitializeSecurity_Original);
+    } else {
+        g_comSecurityDone = true;
+    }
+    g_fallbackStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     return TRUE;
 }
 
 void Wh_ModAfterInit() {
-    if (!g_discoveryHooked.load()) {
-        if (HMODULE module = GetModuleHandleW(L"ControlCenter.dll")) {
-            InstallDiscoveryHooks(module, true);
-        }
-    }
+    InstallWhenSafe();
 }
 
 void Wh_ModUninit() {
-    Log(L">");
+    Log(L"uninit");
+    if (g_fallbackStop) {
+        SetEvent(g_fallbackStop);
+        if (g_fallbackThread) {
+            WaitForSingleObject(g_fallbackThread, INFINITE);
+            CloseHandle(g_fallbackThread);
+        }
+        CloseHandle(g_fallbackStop);
+    }
     for (int attempt = 0; attempt < 25; attempt++) {
         if (RunOnXamlThread(&CleanupOnXamlThread)) {
             Log(L"restored");
