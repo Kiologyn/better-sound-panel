@@ -1,4 +1,4 @@
-# Custom Sound Panel
+# Better Sound Panel
 
 A [Windhawk](https://windhawk.net) mod for Windows 11. It reworks the Sound output page of Quick
 Settings (the arrow next to the volume slider, or Win+Ctrl+V). The page keeps its system look: the
@@ -24,7 +24,7 @@ When the mod is disabled, the page goes back to how it was.
 ## Install
 
 1. Install [Windhawk](https://windhawk.net).
-2. Open [`custom-sound-panel.wh.cpp`](custom-sound-panel.wh.cpp) in this repository and copy its
+2. Open [`better-sound-panel.wh.cpp`](better-sound-panel.wh.cpp) in this repository and copy its
    contents.
 3. In Windhawk, click **Create a new mod**, replace the code with the copied contents, then click
    **Compile Mod** and **Exit editing mode**.

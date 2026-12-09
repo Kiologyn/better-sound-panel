@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const defaultSource = path.join(root, "custom-sound-panel.wh.cpp");
+const defaultSource = path.join(root, "better-sound-panel.wh.cpp");
 
 const windhawk = readWindhawkPaths();
 const regRoot = "HKLM\\SOFTWARE\\Windhawk\\Engine\\Mods";

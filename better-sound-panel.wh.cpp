@@ -1,11 +1,11 @@
 // ==WindhawkMod==
-// @id              custom-sound-panel
-// @name            Custom Sound Panel
+// @id              better-sound-panel
+// @name            Better Sound Panel
 // @description     Reworks the Windows 11 Quick Settings sound page: input devices, disabled devices, volume sliders, a page that grows with its content, no Spatial sound
 // @version         0.1.0
 // @author          Kiologyn
 // @github          https://github.com/Kiologyn
-// @homepage        https://github.com/Kiologyn/custom-sound-panel
+// @homepage        https://github.com/Kiologyn/better-sound-panel
 // @license         GPL-3.0
 // @include         ShellHost.exe
 // @architecture    x86-64
@@ -14,7 +14,7 @@
 
 // ==WindhawkModReadme==
 /*
-# Custom Sound Panel
+# Better Sound Panel
 
 Changes the Sound output page of Windows 11 Quick Settings (the arrow next to
 the volume slider, or Win+Ctrl+V). The page keeps its own look: the mod
@@ -116,7 +116,7 @@ namespace {
 // Log
 // ===========================================================================
 //
-// Wh_Log, and for development a copy in %TEMP%\custom-sound-panel.log: only
+// Wh_Log, and for development a copy in %TEMP%\better-sound-panel.log: only
 // when that file already exists, so users never get one. The shared
 // debug-output reader can be taken by another tool; the file cannot.
 
@@ -133,7 +133,7 @@ void Log(const wchar_t* format, ...) {
     if (!n || n > MAX_PATH - 32) {
         return;
     }
-    wcscat_s(path, L"custom-sound-panel.log");
+    wcscat_s(path, L"better-sound-panel.log");
     HANDLE file = CreateFileW(path, FILE_APPEND_DATA,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -567,7 +567,7 @@ void PruneUndo() {
 // The sound page
 // ===========================================================================
 
-constexpr wchar_t kTag[] = L"CustomSoundPanel";
+constexpr wchar_t kTag[] = L"BetterSoundPanel";
 constexpr wchar_t kGlyphView[] = L"\uE890";
 constexpr wchar_t kGlyphHide[] = L"\uED1A";
 constexpr wchar_t kGlyphSpeaker[] = L"\uE7F5";
