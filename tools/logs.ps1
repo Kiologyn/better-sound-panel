@@ -1,13 +1,13 @@
 # Reads Windhawk logs (OutputDebugString) the way DebugView does, without a window.
 # Prints the lines of one mod (or all [WH] lines with -All) and appends them to a file.
 #
-#   powershell -File tools/logs.ps1 [-Mod custom-sound-panel] [-Out logs/shellhost.log] [-All]
+#   powershell -File tools/logs.ps1 [-Mod better-sound-panel] [-Out logs/shellhost.log] [-All]
 #
 # Run it from an elevated shell. Only one debug-output reader can run at a time: close DebugView and
 # the log panel of the Windhawk editor first.
 
 param(
-    [string]$Mod = "custom-sound-panel",
+    [string]$Mod = "better-sound-panel",
     [string]$Out = (Join-Path $PSScriptRoot "..\logs\shellhost.log"),
     [switch]$All
 )

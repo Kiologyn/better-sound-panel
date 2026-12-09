@@ -1,5 +1,5 @@
 {
-  "name": "custom-sound-panel-tools",
+  "name": "better-sound-panel-tools",
   "private": true,
   "description": "Local development tools: build the mod with Windhawk's compiler, install it into Windhawk, read its logs",
   "type": "module",
