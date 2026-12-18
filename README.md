@@ -4,6 +4,8 @@ A [Windhawk](https://windhawk.net) mod for Windows 11. It reworks the Sound outp
 Settings (the arrow next to the volume slider, or Win+Ctrl+V). The page keeps its system look: the
 mod changes and adds elements instead of replacing it.
 
+<img src="docs/screenshot.png" alt="The Sound output page with the mod" width="560">
+
 - **Input device**: a new section with microphones and other input devices, built like the output
   list.
 - **A click** on a device makes it the default device. A click on a disabled device enables it
